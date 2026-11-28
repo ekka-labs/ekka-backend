@@ -280,7 +280,15 @@ fn the_checks_are_the_published_schemas() {
     assert_eq!(g["additionalProperties"], false);
     assert_eq!(
         keys(&g["properties"]),
-        ["ca_pem_path", "client_id", "issuer", "url", "workspace"]
+        [
+            "ca_pem_path",
+            "client_id",
+            "issuer",
+            "signin",
+            "url",
+            "workspace"
+        ],
+        "the adapter reads backend_gateway.signin: the vendored contracts must publish it"
     );
     let mut greq: Vec<&str> = g["required"]
         .as_array()
@@ -324,6 +332,54 @@ fn the_checks_are_the_published_schemas() {
     assert_eq!(a["pattern"], "^(/[A-Za-z0-9_.-]+)+$");
     assert_eq!(a["maxLength"], 255);
     assert_eq!(a["not"]["pattern"], "(^|/)\\.\\.?(/|$)");
+
+    // backend_gateway.signin: exactly the two modes `SignInMode` reads, each
+    // closed, with the checks `check` makes.
+    let modes = g["properties"]["signin"]["oneOf"].as_array().unwrap();
+    assert_eq!(modes.len(), 2);
+    let mode = |i: usize| &modes[i];
+    for (i, name, required) in [
+        (0, "client_credentials.v1", vec!["mode"]),
+        (
+            1,
+            "ekka_desk_pass.v1",
+            vec!["gateway_id", "installation_id", "key_path", "mode"],
+        ),
+    ] {
+        let m = mode(i);
+        assert_eq!(m["properties"]["mode"]["const"], name);
+        assert_eq!(m["additionalProperties"], false, "{name}");
+        let mut req: Vec<&str> = m["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        req.sort_unstable();
+        assert_eq!(req, required, "{name}");
+        let mut props = keys(&m["properties"]);
+        props.sort();
+        assert_eq!(props, required, "{name}");
+    }
+    let pass = &mode(1)["properties"];
+    assert_eq!(pass["installation_id"]["$ref"], "#/$defs/uuid");
+    assert_eq!(pass["key_path"]["$ref"], "#/$defs/absolute_path");
+    assert_eq!(
+        pass["gateway_id"]["pattern"],
+        "^urn:ekka:desk-gateway:(production|development):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    );
+    assert_eq!(
+        g["if"],
+        json!({ "required": ["signin"], "properties": { "signin": { "required": ["mode"], "properties": { "mode": { "const": "ekka_desk_pass.v1" } } } } })
+    );
+    assert_eq!(
+        g["then"],
+        json!({ "properties": { "issuer": { "pattern": "^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/oidc/orgs/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" } } })
+    );
+    // The contract's own desk-pass sample loads, and is that mode.
+    let f = file(&vendored("samples/adapter-config.desk-pass.json"), 0o600);
+    let l = load(f.path(), uid()).unwrap();
+    assert_eq!(l.config.backend_gateway.signin.name(), "ekka_desk_pass.v1");
 }
 
 /// The issuer is required: the adapter has nowhere else to learn where its
