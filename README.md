@@ -31,30 +31,46 @@ the next call for its desk (see "Recovery" below).
 
 ## What the adapter never holds
 
-Each line is enforced in this repository's code, named in brackets.
+Each line is enforced in this repository's code, named in brackets. The
+adapter signs in to the desk backend in ONE of two ways, named by its
+configuration (`backend_gateway.signin`, see "Signing in" below):
+`client_credentials.v1`, a client secret, or `ekka_desk_pass.v1`, a pass
+Govern issues for each operation.
 
-- **No stored credential.** The configuration holds none. The adapter's
+- **No stored credential.** The configuration holds none. Under
+  `client_credentials.v1`, the adapter's
   credential (the client secret of the Enclave's `desks` connection) stays in
   the customer's Enclave vault. The Enclave's API gate adds it to each call as
   `Authorization: Bearer`, and the adapter holds it for that call only. It is
   zeroed when the call ends, never printed, and cannot be serialized
-  (`token::Credential`; tested in `token_tests.rs`).
-- **No token on disk.** The adapter signs in to NVIDIA OpenShell's gateway
-  with that credential. It keeps ONE desk backend token, in memory only, tied
-  to a digest of the credential it came from. A rotated credential gets a new
-  token, and a token the desk backend refuses is dropped. Neither the token nor the credential is
-  ever logged or put in an error (`signin.rs`).
-- **No signing key.** It holds only Govern's PUBLIC keys: one or two Ed25519
-  keys, each matched to a token by exact `key_id` (`config.rs`, `token.rs`). It
-  can check Govern's signature. It cannot make one.
+  (`token::Credential`; tested in `token_tests.rs`). Under
+  `ekka_desk_pass.v1` there is no such credential, and a call's
+  `Authorization` header is neither required nor read (`token.rs`).
+- **No token on disk.** Under `client_credentials.v1` the adapter signs in to
+  NVIDIA OpenShell's gateway with that credential. It keeps ONE desk backend
+  token, in memory only, tied to a digest of the credential it came from. A
+  rotated credential gets a new token, and a token the desk backend refuses is
+  dropped (`signin.rs`). Under `ekka_desk_pass.v1` it keeps each pass in
+  memory only, by the id of the Gate Token it was issued for, and uses it again
+  only for that Gate Token (`desk_pass.rs`). No token, pass or credential is
+  ever logged or put in an error.
+- **No key that signs for Govern.** It holds only Govern's PUBLIC keys: one or
+  two Ed25519 keys, each matched to a token by exact `key_id` (`config.rs`,
+  `token.rs`). It can check Govern's signature. It cannot make one. Under
+  `ekka_desk_pass.v1` it also holds ONE private key of its own, read at start
+  from the file the configuration names: it signs only the proof that the
+  caller is this installation's adapter, which Govern checks against the
+  public key registered for the installation (`desk_pass.rs`).
 - **No provider secret.** It reads provider records only as NVIDIA OpenShell
   answers them, with every credential value `REDACTED`. Any other value is
   refused `PROVIDER_CREDENTIAL_NOT_REDACTED`, named by its key, never hashed or
   shown (`providers.rs`; tested in `providers_tests.rs`). It never creates,
   changes or deletes a provider record.
 - **Only its own sign-in.** It signs in only as its own client,
-  `ekka-desk-admin`, and the configuration is refused if it names any other
-  (`config.rs`). That client is NOT powerless: its calls (below) need
+  `ekka-desk-admin` under `client_credentials.v1`, and the configuration is
+  refused if it names any other (`config.rs`); under `ekka_desk_pass.v1`, as
+  `adapter/<installation_id>`, and only at Govern's issuer for its own
+  organization. That client is NOT powerless: its calls (below) need
   `sandbox:read`, `sandbox:write`, `provider:read` and `config:write`, with the
   administrator role NVIDIA OpenShell's gateway requires for them. It needs
   exactly those, never `provider:write` or `openshell:all`. It never holds the
@@ -88,7 +104,7 @@ Each line is enforced in this repository's code, named in brackets.
   `.used` (`recover.rs`). Neither holds a secret.
 - **Every call it makes has a time limit.** The desk backend: 10 s to connect,
   30 s per call (`gateway.rs`). The sign-in service, discovery and token: 10 s
-  (`signin.rs`). The Enclave's claim socket: 10 s (`claims.rs`). None can hang
+  (`signin.rs`). Govern's token endpoint: 10 s (`desk_pass.rs`). The Enclave's claim socket: 10 s (`claims.rs`). None can hang
   a desk call.
 - **Logs name, never carry.** A call is logged by its token id, run id,
   operation id, route, outcome and refusal code (`server.rs`).
@@ -115,10 +131,102 @@ credential: the backend's credential arrives with each call.
 | `organization_id` | a token's `tenant_id` must equal it |
 | `api_gate_instance` | a token's `scope.instance` must equal it |
 | `govern_keys` | 1 or 2 `{key_id, public_key_b64}`; a token's `key_id` must match one exactly |
-| `backend_gateway` | `{url, client_id, workspace, issuer, ca_pem_path?}`: the desk backend this adapter administers, and the sign-in service it gets its desk backend token from |
+| `backend_gateway` | `{url, client_id, workspace, issuer, ca_pem_path?, signin?}`: the desk backend this adapter administers, the sign-in service it gets its desk backend token from, and how it signs in (below) |
 | `deadline_seconds` | default 120; 150 or more is refused |
 | `socket_path` | default `/run/ekka-backend/backend.sock`; its directory must be this user's, mode 0700 |
 | `state_dir` | default `/var/lib/ekka-backend` |
+
+### Signing in: `backend_gateway.signin`
+
+ONE mode, named by the file and never guessed. The running adapter builds
+only that mode, so a failed sign-in never falls back to the other.
+
+| `mode` | Fields | How the adapter signs in |
+|---|---|---|
+| `client_credentials.v1` (also when `signin` is absent) | none | The Enclave's API gate adds the client secret to each call as `Authorization: Bearer`. The adapter exchanges it at `issuer` for a desk backend token. Every configuration written before this field means the same. |
+| `ekka_desk_pass.v1` | `installation_id`, `gateway_id`, `key_path` | No client secret exists. For each ADMITTED operation, the adapter exchanges that operation's own Gate Token at Govern's token endpoint for a short-lived pass, and calls the desk backend with the pass. `issuer` must be Govern's issuer for this organization, `https://<Govern host>/oidc/orgs/<organization_id>`. |
+
+A desk-pass configuration, as a developer Mac's host writes it:
+
+```json
+{
+  "config_version": 1,
+  "organization_id": "7c1e2a3b-4d5e-4f60-8a71-92b3c4d5e6f7",
+  "api_gate_instance": "enclave2f8e7d6cApi",
+  "govern_keys": [{ "key_id": "govern-gate-token-v1", "public_key_b64": "<from Govern's ekka-configuration>" }],
+  "backend_gateway": {
+    "url": "https://127.0.0.1:8080",
+    "client_id": "ekka-desk-admin",
+    "workspace": "desks",
+    "issuer": "https://<Govern host>/oidc/orgs/7c1e2a3b-4d5e-4f60-8a71-92b3c4d5e6f7",
+    "ca_pem_path": "/private/var/db/ekka-dev/<uid>/tls/ca.crt",
+    "signin": {
+      "mode": "ekka_desk_pass.v1",
+      "installation_id": "<the installation's id, lowercase UUID>",
+      "gateway_id": "urn:ekka:desk-gateway:development:<uuid Govern answered at registration>",
+      "key_path": "/private/var/db/ekka-dev/<uid>/backend/adapter-key.pem"
+    }
+  },
+  "deadline_seconds": 120,
+  "socket_path": "/private/var/db/ekka-dev/<uid>/run/backend/backend.sock",
+  "state_dir": "/private/var/db/ekka-dev/<uid>/backend"
+}
+```
+
+`client_id` stays `ekka-desk-admin` and is sent nowhere under a desk pass.
+
+**The exchange** (`desk_pass.rs`) is RFC 8693 token exchange, one form
+`POST` to `issuer` + `/token`:
+
+| Field | Value |
+|---|---|
+| `grant_type` | `urn:ietf:params:oauth:grant-type:token-exchange` |
+| `audience` | `gateway_id` |
+| `subject_token` | the `SIGNED_GATE_TOKEN` envelope the `X-EKKA-Gate-Token` header carried, base64-decoded and otherwise byte for byte |
+| `subject_token_type` | `urn:ekka:params:oauth:token-type:gate-token` |
+| `client_assertion_type` | `urn:ietf:params:oauth:client-assertion-type:jwt-bearer` |
+| `client_assertion` | an RFC 7523 JWT, signed ES256 with the key at `key_path` |
+
+The assertion's header is `{"alg": "ES256", "kid": "<RFC 7638 thumbprint of the public key>"}`.
+Its claims are `iss` and `sub` `adapter/<installation_id>`, `aud`
+`issuer` + `/token` (one string), `iat`, `exp` 150 s after `iat` (Govern
+accepts at most 300, so either clock may be 150 s off), a random `jti` for
+every assertion, `ekka_gateway_id` (`gateway_id`) and `ekka_gate_token_id`
+(the Gate Token's `token_id`).
+
+- **Only after admission.** A pass is asked for only by the driver, for a
+  call whose Gate Token was verified and consumed. A call with no Gate Token,
+  or one for another organization or API gate, is refused before that, and
+  asks for no pass.
+- **Refusals.** A 400, 401, 403 or 409 is the call's answer at once,
+  `BACKEND_REFUSED`, and is never retried. A 503 or no answer is asked twice
+  more, each time with a new assertion, then answers `BACKEND_UNAVAILABLE`.
+  Nothing reaches the desk backend, and no desk is claimed, without a pass.
+- **Reuse.** A pass is used again only for the same Gate Token id, and only
+  until 30 s before the earlier of its `expires_in` and the Gate Token's
+  `expires_at`; a pass that states no lifetime is used once. So a pass is
+  never used for another operation. A read-back or a recovery runs inside the
+  current call, under that call's own Gate Token.
+- **Logs.** A refusal is logged by HTTP status and Govern's `code` and
+  `reason`, each only when it is one plain word.
+
+**The key file** (`key_path`, read once at start): an ES256 (P-256) private
+key in unencrypted PKCS#8 PEM (`BEGIN PRIVATE KEY`) that carries its public
+key, as `openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256` and
+rcgen's `KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)` with `serialize_pem()`
+write it. A SEC1 key (`BEGIN EC PRIVATE KEY`) or an encrypted one is refused
+(`KEY_INVALID`). It must be a regular file, never a symlink (it is opened
+without following one), owned by the user the adapter runs as, and closed to
+group and others: mode 0600 or 0400. Otherwise the adapter does not start
+(`KEY_UNSAFE`, naming the fix).
+
+Its public half is what the desk backend's registration with Govern sends as
+`adapter_public_jwk`: `{"kty": "EC", "crv": "P-256", "x": "<base64url>", "y": "<base64url>"}`.
+`ekka-backend public-key [--config <path>]` prints that JWK and its key id
+(`adapter_kid`, the RFC 7638 thumbprint Govern computes), after the same
+checks `serve` makes, so a host can confirm the adapter accepts the file it
+wrote. `digest provider --from-gateway` signs in with a client secret, so it
+is refused under a desk pass.
 
 ## Digests for a desk grant's limits
 
