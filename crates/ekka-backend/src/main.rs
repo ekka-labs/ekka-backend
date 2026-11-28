@@ -6,7 +6,8 @@
 //! the change on the desk backend. Its protocol is `ekka.backend.v1` (the
 //! vendored contract, `vendor/contracts/backend/`).
 //!
-//! Commands: `--version`, `health`, `digest`, and `serve`, which listens on
+//! Commands: `--version`, `health`, `digest`, `public-key` (the signing key's
+//! public half, under `ekka_desk_pass.v1`), and `serve`, which listens on
 //! the contract's socket, verifies every call's Govern-signed token, checks
 //! the grant's limits and runs the operation on the gateway, recording each
 //! change first and finishing one still `running` at the next call for its
@@ -20,6 +21,7 @@ mod answer;
 mod claims;
 mod config;
 mod constraints;
+mod desk_pass;
 mod digest;
 mod digest_cmd;
 mod driver;
@@ -69,6 +71,9 @@ enum Command {
     /// Print one provider's configuration digest, read from the gateway the
     /// config at this path names; the client secret comes on stdin.
     DigestFromGateway { name: String, config: PathBuf },
+    /// Print the public key and key id of the signing key the config at this
+    /// path names (`ekka_desk_pass.v1`), after the checks `serve` makes.
+    PublicKey(PathBuf),
 }
 
 fn version_line() -> String {
@@ -78,7 +83,7 @@ fn version_line() -> String {
     )
 }
 
-const USAGE: &str = "usage: ekka-backend --version | serve [--config <path>] | health [--config <path>] | digest policy|provider <file|-> | digest provider --from-gateway <name> [--config <path>] (client secret on stdin)";
+const USAGE: &str = "usage: ekka-backend --version | serve [--config <path>] | health [--config <path>] | public-key [--config <path>] | digest policy|provider <file|-> | digest provider --from-gateway <name> [--config <path>] (client secret on stdin)";
 
 fn command(args: &[String]) -> Command {
     match args {
@@ -95,6 +100,10 @@ fn command(args: &[String]) -> Command {
         }
         [serve, flag, path] if serve == "serve" && flag == "--config" && !path.is_empty() => {
             Command::Serve(PathBuf::from(path))
+        }
+        [k] if k == "public-key" => Command::PublicKey(PathBuf::from(config::DEFAULT_PATH)),
+        [k, flag, path] if k == "public-key" && flag == "--config" && !path.is_empty() => {
+            Command::PublicKey(PathBuf::from(path))
         }
         [d, p, flag, name] if d == "digest" && p == "provider" && flag == "--from-gateway" && !name.is_empty() => {
             Command::DigestFromGateway {
@@ -141,22 +150,77 @@ fn limit_open_files() -> Result<(), String> {
     .map_err(|e| format!("the open-file limit cannot be set: {e}"))
 }
 
-/// The sign-in service and the gateway the config names, over TLS that
-/// trusts the public roots and the config's CA.
-fn backend(c: &config::Config) -> Result<(signin::Tokens, gateway::Gateway), String> {
+/// The sign-in the config names (only that one) and the gateway, over TLS
+/// that trusts the public roots and the config's CA. Under
+/// `ekka_desk_pass.v1` the installation's key is read and checked here, as
+/// user `uid`: an unsafe or unreadable key stops the adapter.
+fn backend(c: &config::Config, uid: u32) -> Result<(signin::SignIn, gateway::Gateway), String> {
     let g = &c.backend_gateway;
     let ca = config::ca_pem(g)?;
-    let issuer = signin::Issuer::new(&g.issuer, &g.client_id, ca.as_deref())?;
+    let signin = match &g.signin {
+        config::SignInMode::ClientCredentials {} => signin::SignIn::ClientCredentials(Box::new(
+            signin::Tokens::new(signin::Issuer::new(&g.issuer, &g.client_id, ca.as_deref())?),
+        )),
+        config::SignInMode::DeskPass {
+            installation_id,
+            gateway_id,
+            key_path,
+        } => {
+            let key = desk_pass::AdapterKey::load(key_path, uid)?;
+            signin::SignIn::DeskPass(Box::new(desk_pass::Passes::new(desk_pass::Issuer::new(
+                &g.issuer,
+                installation_id,
+                gateway_id,
+                key,
+                ca.as_deref(),
+            )?)))
+        }
+    };
     let gw = gateway::Gateway::connect(&g.url, ca.as_deref(), &g.workspace)?;
-    Ok((signin::Tokens::new(issuer), gw))
+    Ok((signin, gw))
 }
 
 async fn digest_from_gateway(name: &str, path: &std::path::Path) -> Result<String, String> {
     let uid = rustix::process::geteuid().as_raw();
     let loaded = config::load(path, uid)?;
+    // Refused before the secret is read: under a pass there is no secret to
+    // send, and a pass is issued only for an admitted operation.
+    if !matches!(
+        loaded.config.backend_gateway.signin,
+        config::SignInMode::ClientCredentials {}
+    ) {
+        return Err(format!(
+            "SIGNIN_MODE: {} signs in with a client secret, which backend_gateway.signin {} does not use; a desk pass is issued only for an admitted operation",
+            "digest provider --from-gateway",
+            loaded.config.backend_gateway.signin.name()
+        ));
+    }
     let secret = digest_cmd::read_secret(std::io::stdin())?;
-    let (tokens, gw) = backend(&loaded.config)?;
+    let (signin, gw) = backend(&loaded.config, uid)?;
+    let signin::SignIn::ClientCredentials(tokens) = signin else {
+        return Err("SIGNIN_MODE: the config names no client secret sign-in".into());
+    };
     digest_cmd::from_gateway(&tokens, &gw, &secret, name).await
+}
+
+/// The public key and key id of the signing key the config at `path` names,
+/// as JSON: what a registration sends, read with every check `serve` makes.
+fn public_key(path: &std::path::Path) -> Result<String, String> {
+    let uid = rustix::process::geteuid().as_raw();
+    let loaded = config::load(path, uid)?;
+    let config::SignInMode::DeskPass { key_path, .. } = &loaded.config.backend_gateway.signin
+    else {
+        return Err(format!(
+            "SIGNIN_MODE: backend_gateway.signin is {}; only ekka_desk_pass.v1 names a signing key",
+            loaded.config.backend_gateway.signin.name()
+        ));
+    };
+    let key = desk_pass::AdapterKey::load(key_path, uid)?;
+    Ok(serde_json::json!({
+        "adapter_public_jwk": key.public_jwk(),
+        "adapter_kid": key.kid(),
+    })
+    .to_string())
 }
 
 async fn run(path: PathBuf) -> Result<(), String> {
@@ -165,11 +229,27 @@ async fn run(path: PathBuf) -> Result<(), String> {
     tracing::info!("{}", loaded.start_line());
     limit_open_files()?;
     let c = &loaded.config;
-    // The issuer is checked before the adapter listens: a document that
-    // names another issuer, or a token endpoint off its origin, stops it.
-    let (tokens, gateway) = backend(c)?;
-    tokens.discover_now().await.map_err(|e| e.to_string())?;
-    tracing::info!(issuer = %tokens.issuer().origin_text(), "issuerDiscovered");
+    let (signin, gateway) = backend(c, uid)?;
+    match &signin {
+        // The issuer is checked before the adapter listens: a document that
+        // names another issuer, or a token endpoint off its origin, stops it.
+        signin::SignIn::ClientCredentials(tokens) => {
+            tokens.discover_now().await.map_err(|e| e.to_string())?;
+            tracing::info!(issuer = %tokens.issuer().origin_text(), "issuerDiscovered");
+        }
+        // Nothing is asked of Govern at start: its token endpoint is fixed by
+        // the issuer, and a pass is asked for only by an admitted operation.
+        signin::SignIn::DeskPass(passes) => {
+            let i = passes.issuer();
+            tracing::info!(
+                issuer = %i.origin_text(),
+                client = %i.client(),
+                gateway_id = %i.gateway_id(),
+                key_id = %i.key().kid(),
+                "deskPassSignIn"
+            );
+        }
+    }
     // The Enclave's claim socket is `enclave.sock` beside the adapter's own.
     // The operation records: an unsafe or unreadable store stops the adapter.
     let store = std::sync::Arc::new(store::Store::open(&c.state_dir, uid)?);
@@ -177,7 +257,7 @@ async fn run(path: PathBuf) -> Result<(), String> {
     let _state_lock = store::lock_state_dir(&c.state_dir)?;
     let driver = std::sync::Arc::new(driver::Backend {
         gateway,
-        tokens,
+        signin,
         claims: claims::Claims::beside(&c.socket_path, uid),
         // A change's answer is written here before its claim is released.
         records: driver::Records::Store(store.clone()),
@@ -258,6 +338,16 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Command::PublicKey(path) => match public_key(&path) {
+            Ok(out) => {
+                println!("{out}");
+                ExitCode::SUCCESS
+            }
+            Err(why) => {
+                eprintln!("{why}");
+                ExitCode::from(2)
+            }
+        },
         Command::DigestFromGateway { name, config } => {
             let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()

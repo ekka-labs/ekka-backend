@@ -32,13 +32,18 @@ use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use ekka_backend_fakegw::faults::Planted;
-use ekka_backend_fakegw::{fake_enclave, fake_gateway, fake_issuer};
+use ekka_backend_fakegw::{fake_enclave, fake_gateway, fake_govern, fake_issuer};
 
 /// The backend credential the Enclave's vault would inject: the sign-in
 /// client secret. It must never be shown.
 const SECRET: &str = "PLANTED-backend-credential-7Hq2Zx9";
 /// The gateway token the sign-in service mints from it. Never shown either.
 const GW_TOKEN: &str = "PLANTED-gateway-token-4Kd8Wm";
+/// Under `ekka_desk_pass.v1`: the pass Govern issues. Never shown either.
+const PASS: &str = "PLANTED-desk-pass-6Tr3Qy";
+/// The installation the host generated, and the gateway Govern registered.
+const INSTALLATION: &str = "2f8e7d6c-5b4a-4392-8170-6e5d4c3b2a19";
+const GATEWAY_ID: &str = "urn:ekka:desk-gateway:development:0b6f4a52-1c3d-4e5f-8a9b-0c1d2e3f4a5b";
 const ORG: &str = "11111111-1111-4111-8111-111111111111";
 const INSTANCE: &str = "enclave3a7e592fApi";
 const RUN: &str = "0b3d5f7a-1c2e-4a6b-8d9f-0e1a2b3c4d5e";
@@ -209,6 +214,8 @@ struct Grant {
     op: &'static str,
     grant: Option<Value>,
     tenant: String,
+    /// The API gate the token is for.
+    instance: String,
 }
 
 impl Grant {
@@ -217,6 +224,7 @@ impl Grant {
             op: "write",
             grant: Some(grant.clone()),
             tenant: ORG.into(),
+            instance: INSTANCE.into(),
         }
     }
     fn read() -> Self {
@@ -224,6 +232,7 @@ impl Grant {
             op: "read",
             grant: None,
             tenant: ORG.into(),
+            instance: INSTANCE.into(),
         }
     }
 }
@@ -245,7 +254,7 @@ fn gate_token(g: &Grant, body: &[u8]) -> String {
         "expires_at": at(now + chrono::Duration::minutes(25)),
         "tenant_id": g.tenant,
         "run_id": RUN,
-        "scope": { "contract": "ekka.gate.api.v1", "instance": INSTANCE, "resource": "apis/desks", "op": g.op },
+        "scope": { "contract": "ekka.gate.api.v1", "instance": g.instance, "resource": "apis/desks", "op": g.op },
         "constraints": constraints
     });
     let canonical = serde_json::to_vec(&token).unwrap();
@@ -345,7 +354,31 @@ struct Call {
     operation_id: String,
     /// Override the gate token header (None: sign one for this call).
     gate_token: Option<String>,
-    credential: String,
+    /// Send no `x-ekka-gate-token` header at all.
+    no_gate_token: bool,
+    /// The `Authorization: Bearer` value; `None` sends no such header (a
+    /// desk-pass install has no client secret to add).
+    credential: Option<String>,
+}
+
+/// How the adapter under test signs in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SignIn {
+    /// `client_credentials.v1`: the call's client secret at the sign-in service.
+    ClientCredentials,
+    /// `ekka_desk_pass.v1`: a pass from the fake Govern, the key file at
+    /// `key_mode`, and Govern holding another installation's public key when
+    /// `foreign_key`.
+    DeskPass { key_mode: u32, foreign_key: bool },
+}
+
+impl SignIn {
+    fn desk_pass() -> Self {
+        Self::DeskPass {
+            key_mode: 0o600,
+            foreign_key: false,
+        }
+    }
 }
 
 struct Harness {
@@ -356,6 +389,16 @@ struct Harness {
     gw: fake_gateway::Shared,
     idp: fake_issuer::Shared,
     enc: fake_enclave::Shared,
+    /// Under `ekka_desk_pass.v1`: the fake Govern, the folder holding the
+    /// key (outside `dir`, so the secret search never meets the key's own
+    /// file), and the key's PEM.
+    govern: Option<fake_govern::Shared>,
+    key_dir: Option<tempfile::TempDir>,
+    key_pem: String,
+    /// What the gateway accepts: the minted token, or the pass.
+    gateway_token: &'static str,
+    /// What each call carries as `Authorization: Bearer`, if anything.
+    bearer: Option<&'static str>,
     child: Option<Child>,
     /// Everything the adapter printed, across restarts.
     output: Arc<Mutex<Vec<u8>>>,
@@ -375,6 +418,21 @@ impl Harness {
 
     /// The fakes, then the adapter, with `tweak` applied to its config.
     async fn start_with(tweak: impl FnOnce(&mut Value)) -> Self {
+        let mut h = Self::build(SignIn::ClientCredentials, tweak).await;
+        h.spawn().await;
+        h
+    }
+
+    /// The same, signing in by `ekka_desk_pass.v1`.
+    async fn start_desk_pass(signin: SignIn) -> Self {
+        let mut h = Self::build(signin, |_| {}).await;
+        h.spawn().await;
+        h
+    }
+
+    /// The fakes and the adapter's files, with `tweak` applied to its
+    /// config; the adapter is not started.
+    async fn build(signin: SignIn, tweak: impl FnOnce(&mut Value)) -> Self {
         let (ca, cert, key) = fake_issuer::throwaway_ca();
         let idp = fake_issuer::start_tls(
             &fake_issuer::basic("ekka-desk-admin", SECRET),
@@ -384,8 +442,55 @@ impl Harness {
         .await;
         idp.lock().unwrap().token_answer =
             json!({ "access_token": GW_TOKEN, "token_type": "Bearer", "expires_in": 300 });
-        let issuer = idp.lock().unwrap().issuer.clone();
-        let (addr, gw) = fake_gateway::start_tls(GW_TOKEN, cert, key).await;
+        let mut issuer = idp.lock().unwrap().issuer.clone();
+        let gateway_token = match signin {
+            SignIn::ClientCredentials => GW_TOKEN,
+            SignIn::DeskPass { .. } => PASS,
+        };
+        let (mut govern, mut key_dir, mut key_pem, mut signin_block) =
+            (None, None, String::new(), None);
+        if let SignIn::DeskPass {
+            key_mode,
+            foreign_key,
+        } = signin
+        {
+            let (pem, public, kid) = fake_govern::adapter_key();
+            // Govern holds the public key registered for this installation:
+            // the adapter's own, or another installation's.
+            let (public, kid) = if foreign_key {
+                let (_, p, k) = fake_govern::adapter_key();
+                (p, k)
+            } else {
+                (public, kid)
+            };
+            let g = fake_govern::start_tls(
+                ORG,
+                GATEWAY_ID,
+                INSTALLATION,
+                &public,
+                &kid,
+                cert.clone(),
+                key.clone(),
+            )
+            .await;
+            g.lock().unwrap().pass = PASS.into();
+            issuer = g.lock().unwrap().issuer.clone();
+            let kd = tempfile::Builder::new()
+                .prefix("ekk")
+                .tempdir_in("/tmp")
+                .unwrap();
+            let key_path = kd.path().join("adapter-key.pem");
+            std::fs::write(&key_path, &pem).unwrap();
+            set_mode(&key_path, key_mode);
+            signin_block = Some(json!({
+                "mode": "ekka_desk_pass.v1",
+                "installation_id": INSTALLATION,
+                "gateway_id": GATEWAY_ID,
+                "key_path": key_path,
+            }));
+            (govern, key_dir, key_pem) = (Some(g), Some(kd), pem);
+        }
+        let (addr, gw) = fake_gateway::start_tls(gateway_token, cert, key).await;
         seed_github(&mut gw.lock().unwrap());
         let gateway_url = format!("https://{addr}");
 
@@ -417,12 +522,15 @@ impl Harness {
             "socket_path": socket,
             "state_dir": state_dir,
         });
+        if let Some(b) = signin_block {
+            config["backend_gateway"]["signin"] = b;
+        }
         tweak(&mut config);
         let config_path = dir.path().join("config.json");
         std::fs::write(&config_path, config.to_string()).unwrap();
         set_mode(&config_path, 0o600);
         let deadline = config["deadline_seconds"].as_u64().unwrap();
-        let mut h = Self {
+        Self {
             dir,
             config: config_path,
             socket,
@@ -430,14 +538,20 @@ impl Harness {
             gw,
             idp,
             enc,
+            govern,
+            key_dir,
+            key_pem,
+            gateway_token,
+            bearer: match signin {
+                SignIn::ClientCredentials => Some(SECRET),
+                SignIn::DeskPass { .. } => None,
+            },
             child: None,
             output: Arc::default(),
             bodies: Vec::new(),
             grant: grant(),
             call_limit: Duration::from_secs(deadline + 30),
-        };
-        h.spawn().await;
-        h
+        }
     }
 
     /// Start the adapter and wait until it answers on its socket.
@@ -532,7 +646,8 @@ impl Harness {
             grant,
             operation_id: fresh_operation_id(),
             gate_token: None,
-            credential: SECRET.to_string(),
+            no_gate_token: false,
+            credential: self.bearer.map(str::to_string),
         }
     }
 
@@ -542,12 +657,21 @@ impl Harness {
             .gate_token
             .clone()
             .unwrap_or_else(|| gate_token(&c.grant, &c.body));
+        let gate = if c.no_gate_token {
+            String::new()
+        } else {
+            format!("x-ekka-gate-token: {token}\r\n")
+        };
+        let authorization = c
+            .credential
+            .as_ref()
+            .map(|b| format!("authorization: Bearer {b}\r\n"))
+            .unwrap_or_default();
         let head = format!(
-            "{} {} HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\nx-ekka-gate-token: {token}\r\nauthorization: Bearer {}\r\nx-ekka-operation-id: {}\r\nx-ekka-backend-contract: ekka.backend.v1\r\n\r\n",
+            "{} {} HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n{gate}{authorization}x-ekka-operation-id: {}\r\nx-ekka-backend-contract: ekka.backend.v1\r\n\r\n",
             c.method,
             c.path,
             c.body.len(),
-            c.credential,
             c.operation_id,
         );
         // The whole exchange, connect to the last byte, has one limit; past
@@ -653,7 +777,20 @@ impl Harness {
     fn assert_no_secret_shown(&self) {
         let basic = fake_issuer::basic("ekka-desk-admin", SECRET);
         let basic = basic.trim_start_matches("Basic ");
-        let planted = [SECRET, GW_TOKEN, basic];
+        let mut planted: Vec<String> =
+            vec![SECRET.into(), GW_TOKEN.into(), basic.into(), PASS.into()];
+        // Under a desk pass: every proof sent, and a line of the key.
+        if let Some(g) = &self.govern {
+            planted.extend(
+                g.lock()
+                    .unwrap()
+                    .seen
+                    .iter()
+                    .filter_map(|x| x.form.get("client_assertion").cloned()),
+            );
+            planted.extend(self.key_pem.lines().nth(1).map(str::to_string));
+        }
+        let planted: Vec<&str> = planted.iter().map(String::as_str).collect();
         // At least one answer is in the captured log before it is searched.
         let logs = self.logs_with_answers(1);
         for p in planted {
@@ -674,8 +811,9 @@ impl Harness {
         }
         let seen = self.gw.lock().unwrap().seen_tokens.clone();
         assert!(
-            seen.iter().all(|t| *t == format!("Bearer {GW_TOKEN}")),
-            "the gateway got only the minted token: {seen:?}"
+            seen.iter()
+                .all(|t| *t == format!("Bearer {}", self.gateway_token)),
+            "the gateway got only the minted token or the pass: {seen:?}"
         );
     }
 }
@@ -829,7 +967,11 @@ async fn a_call_without_a_valid_authorization_reaches_nothing() {
     let reached = h.gateway_calls().len();
 
     let mut c = h.call("POST", &stop, None, Grant::write(&grant));
-    c.credential = String::new();
+    c.credential = Some(String::new());
+    h.send(&c).await.assert_refused("CREDENTIAL_MISSING");
+    // No Authorization header at all: refused the same.
+    let mut c = h.call("POST", &stop, None, Grant::write(&grant));
+    c.credential = None;
     h.send(&c).await.assert_refused("CREDENTIAL_MISSING");
 
     let mut c = h.call("POST", "/v1/providers", None, Grant::write(&grant));
@@ -906,7 +1048,13 @@ async fn another_users_process_is_closed_unanswered() {
         cmd.args(["-sS", "-i", "--max-time", "20", "--unix-socket"])
             .arg(&h.socket)
             .args(["-H", &format!("x-ekka-gate-token: {token}")])
-            .args(["-H", &format!("authorization: Bearer {}", c.credential)])
+            .args([
+                "-H",
+                &format!(
+                    "authorization: Bearer {}",
+                    c.credential.as_deref().unwrap_or_default()
+                ),
+            ])
             .args(["-H", &format!("x-ekka-operation-id: {}", c.operation_id)])
             .args(["-H", "x-ekka-backend-contract: ekka.backend.v1"])
             .arg(format!("http://localhost/v1/desks/{DESK}"));
@@ -1572,7 +1720,7 @@ async fn a_planted_credential_never_appears_in_a_log_line_a_response_or_a_file()
         None,
         Grant::write(&h.grant.clone()),
     );
-    c.credential = "PLANTED-wrong-credential-3Lp0".into();
+    c.credential = Some("PLANTED-wrong-credential-3Lp0".into());
     let before = h.answered();
     h.send(&c).await.assert_refused("BACKEND_REFUSED");
     // This call's own answer is in the log before the log is searched for it.
@@ -1884,4 +2032,385 @@ async fn the_secret_search_finds_a_planted_secret() {
     let caught =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h.assert_no_secret_shown()));
     assert!(caught.is_err(), "a secret in a response is found");
+}
+
+// ---------------------------------------------------------------------------
+// Signing in with an EKKA desk pass (`ekka_desk_pass.v1`): no client secret.
+// ---------------------------------------------------------------------------
+
+/// The fake Govern of a desk-pass harness.
+fn govern(h: &Harness) -> std::sync::MutexGuard<'_, fake_govern::State> {
+    h.govern.as_ref().unwrap().lock().unwrap()
+}
+
+/// The envelope JSON an `X-EKKA-Gate-Token` header carries, and its token id.
+fn envelope(header: &str) -> String {
+    String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(header)
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+fn token_id_of(header: &str) -> String {
+    let e: Value = serde_json::from_str(&envelope(header)).unwrap();
+    e["token"]["token_id"].as_str().unwrap().to_string()
+}
+
+/// The sign-in service (client credentials) was never asked anything.
+#[track_caller]
+fn assert_no_client_secret_sign_in(h: &Harness) {
+    let seen = h.idp.lock().unwrap().seen.clone();
+    assert!(
+        seen.is_empty(),
+        "the client-secret sign-in was asked: {seen:?}"
+    );
+}
+
+/// NO CLIENT SECRET ANYWHERE. A governed create is made with a pass Govern
+/// issues for that create's own Gate Token: one exchange, after the call is
+/// verified, its subject token the envelope the call carried byte for byte;
+/// the gateway sees only the pass, and the client-secret sign-in is never
+/// asked. A later read asks its own pass.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_desk_pass_create_is_made_with_no_client_secret() {
+    let mut h = Harness::start_desk_pass(SignIn::desk_pass()).await;
+    let body = h.create_body(base_policy());
+    let mut c = h.call(
+        "POST",
+        "/v1/desks",
+        Some(&body),
+        Grant::write(&h.grant.clone()),
+    );
+    assert_eq!(
+        c.credential, None,
+        "the call carries no Authorization header"
+    );
+    let token = gate_token(&c.grant, &c.body);
+    c.gate_token = Some(token.clone());
+    let rid = request_id_of(&h.gateway_url, &c.operation_id);
+    let r = h.send(&c).await;
+    r.assert_ready();
+    assert_eq!(r.body["backend_id"], FIRST_ID);
+    assert_eq!(h.mutations(), [("CreateSandbox".to_string(), rid)]);
+    {
+        let g = govern(&h);
+        assert_eq!(g.exchanges(), 1, "one pass for the one operation");
+        let seen = &g.seen[0];
+        assert_eq!(seen.status, 200, "{}", seen.why);
+        assert_eq!(
+            seen.form["subject_token"],
+            envelope(&token),
+            "byte for byte"
+        );
+        assert_eq!(
+            seen.assertion_claims["ekka_gate_token_id"],
+            token_id_of(&token)
+        );
+        assert_eq!(seen.authorization, None);
+    }
+    h.status().await.assert_ready();
+    assert_eq!(govern(&h).exchanges(), 2, "the read asked its own pass");
+    assert_no_client_secret_sign_in(&h);
+    assert_eq!(h.held(), None, "the claim is released");
+    h.assert_no_secret_shown();
+}
+
+/// ANOTHER INSTALLATION'S PROOF: the adapter's key is not the one Govern
+/// registered. Govern refuses it, the exchange is not retried, and nothing
+/// reaches the gateway or claims the desk.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proof_signed_by_another_installations_key_writes_nothing() {
+    let mut h = Harness::start_desk_pass(SignIn::DeskPass {
+        key_mode: 0o600,
+        foreign_key: true,
+    })
+    .await;
+    let body = h.create_body(base_policy());
+    h.create(&body).await.0.assert_refused("BACKEND_REFUSED");
+    {
+        let g = govern(&h);
+        assert_eq!(g.exchanges(), 1, "a refusal is never retried");
+        assert_eq!(
+            (g.seen[0].status, g.seen[0].why.as_str()),
+            (401, "wrong_key")
+        );
+    }
+    assert!(h.gateway_calls().is_empty(), "{:?}", h.gateway_calls());
+    assert!(h.mutations().is_empty());
+    assert!(h.enclave_calls().is_empty(), "no desk was claimed");
+    assert_no_client_secret_sign_in(&h);
+    h.assert_no_secret_shown();
+}
+
+/// A CALL WITHOUT ITS OPERATION'S OWN AUTHORIZATION asks no pass and reaches
+/// nothing: no Gate Token, one for another organization or another API gate,
+/// one Govern did not sign, or a read's on a change.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_without_its_own_authorization_asks_no_pass_and_writes_nothing() {
+    let mut h = Harness::start_desk_pass(SignIn::desk_pass()).await;
+    let body = h.create_body(base_policy());
+    let grant = h.grant.clone();
+
+    let mut c = h.call("POST", "/v1/desks", Some(&body), Grant::write(&grant));
+    c.no_gate_token = true;
+    h.send(&c).await.assert_refused("TOKEN_MISSING");
+
+    let mut other_org = Grant::write(&grant);
+    other_org.tenant = "22222222-2222-4222-8222-222222222222".into();
+    let c = h.call("POST", "/v1/desks", Some(&body), other_org);
+    h.send(&c).await.assert_refused("TOKEN_SCOPE");
+
+    let mut other_gate = Grant::write(&grant);
+    other_gate.instance = "enclave0badc0deApi".into();
+    let c = h.call("POST", "/v1/desks", Some(&body), other_gate);
+    h.send(&c).await.assert_refused("TOKEN_SCOPE");
+
+    let mut c = h.call("POST", "/v1/desks", Some(&body), Grant::write(&grant));
+    let mut e: Value = serde_json::from_str(&envelope(&gate_token(&c.grant, &c.body))).unwrap();
+    e["signature_b64"] = json!(b64(&[7u8; 64]));
+    c.gate_token = Some(b64(e.to_string().as_bytes()));
+    h.send(&c).await.assert_refused("TOKEN_INVALID");
+
+    let c = h.call("POST", "/v1/desks", Some(&body), Grant::read());
+    h.send(&c).await.assert_refused("TOKEN_SCOPE");
+
+    assert_eq!(
+        govern(&h).exchanges(),
+        0,
+        "no pass for a call that was not admitted"
+    );
+    assert!(h.gateway_calls().is_empty(), "{:?}", h.gateway_calls());
+    assert!(h.enclave_calls().is_empty());
+    assert_no_client_secret_sign_in(&h);
+    h.assert_no_secret_shown();
+}
+
+/// A REFUSED OR FAILED EXCHANGE IS THE ANSWER: 401 and 403 are asked once
+/// and answer BACKEND_REFUSED; a 503 is asked three times and answers
+/// BACKEND_UNAVAILABLE. Nothing reaches the gateway or claims the desk, and
+/// the client-secret sign-in is never tried in its place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_or_failed_exchange_writes_nothing_and_never_falls_back() {
+    let mut h = Harness::start_desk_pass(SignIn::desk_pass()).await;
+    let body = h.create_body(base_policy());
+    for (status, error, code, answer, asked) in [
+        (
+            401,
+            "invalid_client",
+            "DESK_PASS_PROOF_INVALID",
+            "BACKEND_REFUSED",
+            1,
+        ),
+        (
+            403,
+            "access_denied",
+            "DESK_ACCESS_DENIED",
+            "BACKEND_REFUSED",
+            1,
+        ),
+        (
+            503,
+            "temporarily_unavailable",
+            "DESK_POLICY_UNAVAILABLE",
+            "BACKEND_UNAVAILABLE",
+            3,
+        ),
+    ] {
+        let before = govern(&h).exchanges();
+        govern(&h).planted.extend(std::iter::repeat_n(
+            (status, json!({ "error": error, "code": code })),
+            3,
+        ));
+        h.create(&body).await.0.assert_refused(answer);
+        assert_eq!(govern(&h).exchanges() - before, asked, "HTTP {status}");
+        govern(&h).planted.clear();
+    }
+    govern(&h).planted.push_back((
+        401,
+        json!({ "error": "invalid_grant", "code": "DESK_PASS_PROOF_INVALID", "reason": "gate_token_expired" }),
+    ));
+    h.status().await.assert_refused("BACKEND_REFUSED");
+    assert!(h.gateway_calls().is_empty(), "{:?}", h.gateway_calls());
+    assert!(h.mutations().is_empty());
+    assert!(h.enclave_calls().is_empty(), "no desk was claimed");
+    assert_no_client_secret_sign_in(&h);
+    h.assert_no_secret_shown();
+}
+
+/// EACH OPERATION ITS OWN PASS, each with its own proof: the proof names
+/// this gateway (`ekka_gateway_id`) and that operation's Gate Token
+/// (`ekka_gate_token_id`), comes from `adapter/<installation>` for Govern's
+/// token endpoint, by the registered key, and carries a jti never used before.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_operation_asks_its_own_pass_with_a_proof_that_names_it() {
+    let mut h = Harness::start_desk_pass(SignIn::desk_pass()).await;
+    let body = h.create_body(base_policy());
+    let grant = h.grant.clone();
+    let mut headers = Vec::new();
+    for (path, b) in [
+        ("/v1/desks".to_string(), Some(&body)),
+        (format!("/v1/desks/{DESK}/stop"), None),
+        (format!("/v1/desks/{DESK}/start"), None),
+    ] {
+        let mut c = h.call("POST", &path, b, Grant::write(&grant));
+        let t = gate_token(&c.grant, &c.body);
+        c.gate_token = Some(t.clone());
+        h.send(&c).await.assert_ready();
+        headers.push(t);
+    }
+    let g = govern(&h);
+    assert_eq!(
+        g.exchanges(),
+        3,
+        "one pass per operation, never one operation's for another"
+    );
+    let client = format!("adapter/{INSTALLATION}");
+    let mut jtis = std::collections::HashSet::new();
+    for (seen, t) in g.seen.iter().zip(&headers) {
+        assert_eq!(seen.status, 200, "{}", seen.why);
+        assert_eq!(seen.form["audience"], GATEWAY_ID);
+        assert_eq!(seen.form["subject_token"], envelope(t));
+        assert_eq!(
+            seen.assertion_header,
+            json!({ "alg": "ES256", "kid": g.kid })
+        );
+        let c = &seen.assertion_claims;
+        assert_eq!(c["iss"], client.as_str());
+        assert_eq!(c["sub"], client.as_str());
+        assert_eq!(c["aud"], g.token_endpoint().as_str());
+        assert_eq!(c["ekka_gateway_id"], GATEWAY_ID);
+        assert_eq!(c["ekka_gate_token_id"], token_id_of(t));
+        assert!(c["exp"].as_i64().unwrap() - c["iat"].as_i64().unwrap() <= 300);
+        assert!(
+            jtis.insert(c["jti"].as_str().unwrap().to_string()),
+            "a fresh jti each time"
+        );
+    }
+    drop(g);
+    h.assert_no_secret_shown();
+}
+
+/// Run `ekka-backend <args>` to its end (20 s at most): its status and its
+/// stderr and stdout.
+async fn run_to_end(args: &[&std::ffi::OsStr]) -> (std::process::ExitStatus, String, String) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ekka-backend"))
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if started.elapsed() > Duration::from_secs(20) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("ekka-backend {args:?} kept running");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let (mut err, mut out) = (String::new(), String::new());
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .unwrap();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut out)
+        .unwrap();
+    (status, err, out)
+}
+
+/// THE KEY IS THE INSTALLATION'S ALONE: with a key file group or others can
+/// read, the adapter stops before it listens, names the file and the fix,
+/// and asks Govern nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_file_others_can_read_stops_the_adapter_before_it_listens() {
+    let h = Harness::build(
+        SignIn::DeskPass {
+            key_mode: 0o644,
+            foreign_key: false,
+        },
+        |_| {},
+    )
+    .await;
+    let key = h.key_dir.as_ref().unwrap().path().join("adapter-key.pem");
+    for mode in [0o644, 0o640, 0o604] {
+        set_mode(&key, mode);
+        let (status, err, _) =
+            run_to_end(&["serve".as_ref(), "--config".as_ref(), h.config.as_os_str()]).await;
+        assert!(!status.success(), "{mode:o}: {err}");
+        assert!(
+            err.contains("KEY_UNSAFE")
+                && err.contains(&format!("fix: chmod 600 {}", key.display())),
+            "{mode:o}: {err}"
+        );
+        assert!(!h.socket.exists(), "{mode:o}: it never listened");
+    }
+    assert_eq!(govern(&h).exchanges(), 0);
+}
+
+/// `public-key` prints the key Govern registered for this installation (its
+/// JWK and its RFC 7638 id), after the checks `serve` makes; it refuses an
+/// unsafe key, and a config with no desk-pass sign-in. Under a desk pass,
+/// `digest provider --from-gateway` is refused before it reads a secret.
+#[tokio::test(flavor = "multi_thread")]
+async fn public_key_prints_the_registered_key_and_a_client_secret_command_is_refused() {
+    let h = Harness::build(SignIn::desk_pass(), |_| {}).await;
+    let cfg = h.config.as_os_str();
+    let (status, err, out) = run_to_end(&["public-key".as_ref(), "--config".as_ref(), cfg]).await;
+    assert!(status.success(), "{err}");
+    let printed: Value = serde_json::from_str(out.trim()).unwrap();
+    {
+        let g = govern(&h);
+        let e = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+        assert_eq!(
+            printed,
+            json!({
+                "adapter_public_jwk": { "kty": "EC", "crv": "P-256", "x": e(&g.public_key[1..33]), "y": e(&g.public_key[33..65]) },
+                "adapter_kid": g.kid,
+            })
+        );
+    }
+    assert!(
+        !out.contains(h.key_pem.lines().nth(1).unwrap()),
+        "never the private key"
+    );
+
+    let key = h.key_dir.as_ref().unwrap().path().join("adapter-key.pem");
+    set_mode(&key, 0o644);
+    let (status, err, _) = run_to_end(&["public-key".as_ref(), "--config".as_ref(), cfg]).await;
+    assert_eq!(status.code(), Some(2), "{err}");
+    assert!(err.contains("KEY_UNSAFE"), "{err}");
+
+    let (status, err, _) = run_to_end(&[
+        "digest".as_ref(),
+        "provider".as_ref(),
+        "--from-gateway".as_ref(),
+        "github".as_ref(),
+        "--config".as_ref(),
+        cfg,
+    ])
+    .await;
+    assert_eq!(status.code(), Some(2), "{err}");
+    assert!(err.starts_with("SIGNIN_MODE"), "{err}");
+
+    let plain = Harness::build(SignIn::ClientCredentials, |_| {}).await;
+    let (status, err, _) = run_to_end(&[
+        "public-key".as_ref(),
+        "--config".as_ref(),
+        plain.config.as_os_str(),
+    ])
+    .await;
+    assert_eq!(status.code(), Some(2), "{err}");
+    assert!(err.starts_with("SIGNIN_MODE"), "{err}");
 }

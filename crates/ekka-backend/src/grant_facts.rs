@@ -80,7 +80,7 @@ impl Backend {
             Ok(l) => l,
             Err(e) => {
                 if e == GatewayError::Unauthenticated {
-                    self.tokens.rejected();
+                    self.signin.rejected();
                 }
                 return refused(Code::ProvidersUnreadable);
             }
@@ -124,7 +124,7 @@ impl Backend {
             Err((Miss::Profile, _)) => Fact::Code(FactCode::ProviderProfileMissing),
             Err((Miss::Gateway(e), _)) => {
                 if e == GatewayError::Unauthenticated {
-                    self.tokens.rejected();
+                    self.signin.rejected();
                 }
                 Fact::Code(FactCode::ProviderUnreadable)
             }

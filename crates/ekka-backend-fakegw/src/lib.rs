@@ -6,6 +6,7 @@
 pub mod discovery;
 pub mod fake_enclave;
 pub mod fake_gateway;
+pub mod fake_govern;
 pub mod fake_issuer;
 pub mod faults;
 pub mod sandboxes;

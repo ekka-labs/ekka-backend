@@ -38,6 +38,9 @@ openshell-proto = { path = "../openshell-proto" }
 tonic          = { workspace = true, features = ["tls-ring", "tls-webpki-roots"] }
 reqwest        = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 url            = "2"
+# Under ekka_desk_pass.v1, the installation's ES256 key signs each proof:
+# ring, which rustls already builds on, so no new crate.
+ring           = "0.17"
 # A call's backend credential is zeroed in memory when the call ends.
 zeroize        = "1"
 # An operation's request id is a UUIDv5, so a redelivery maps to the same id.

@@ -5,7 +5,9 @@
 //! A change runs in one order, and every step that refuses says so by the
 //! contract's code:
 //!
-//! 1. its gateway token, minted from the call's own credential (`signin`);
+//! 1. its gateway token, from the call's own credential (`signin`) or, under
+//!    `ekka_desk_pass.v1`, a pass Govern issues for the call's own Gate Token
+//!    (`desk_pass`); nothing else happens without one;
 //! 2. its claim on the desk at the Enclave (`claims`); a busy desk is
 //!    `DESK_BUSY`, and the claim names the desk's required providers;
 //! 3. what must hold before the call (the creation policy a policy change is
@@ -33,11 +35,12 @@ use serde_json::Value;
 
 use crate::answer::{Answer, Code, DeskFacts};
 use crate::claims::{ClaimError, Claims, Outcome, ReadBack};
+use crate::desk_pass::PassError;
 use crate::enforce;
 use crate::gateway::{Gateway, GatewayError};
 use crate::normalize::{message, message_digest, message_json, POLICY};
 use crate::providers;
-use crate::signin::{SignInError, Tokens};
+use crate::signin::{SignIn, SignInError};
 use crate::store::PendingRelease;
 use crate::token::Admitted;
 
@@ -76,7 +79,8 @@ pub fn settle_window(deadline: std::time::Duration) -> std::time::Duration {
 /// The backend the driver reaches.
 pub struct Backend {
     pub gateway: Gateway,
-    pub tokens: Tokens,
+    /// The one sign-in mode the config names.
+    pub signin: SignIn,
     pub claims: Claims,
     /// The operation records: a change's answer is written here BEFORE its
     /// claim is released ([`Backend::conclude`]).
@@ -163,23 +167,42 @@ impl Notes for Noted {
 }
 
 impl Backend {
-    /// The gateway token for this call's credential.
+    /// The gateway token for this call, by the configured mode only: from the
+    /// call's credential, or a pass for the call's own Gate Token. `a` is
+    /// admitted, so no pass is ever asked for a call that was not. A read-back
+    /// or a recovery runs inside the CURRENT call and carries its credential
+    /// and Gate Token (`recover.rs`).
     async fn bearer(&self, a: &Admitted) -> Result<zeroize::Zeroizing<String>, Answer> {
-        self.tokens
-            .bearer(a.verified().credential.expose())
-            .await
-            .map_err(|e| match e {
-                SignInError::Rejected => refused(Code::BackendRefused),
-                SignInError::Unreachable(_) | SignInError::Mismatch(_) => {
-                    refused(Code::BackendUnavailable)
-                }
-            })
+        let credential = &a.verified().credential;
+        match &self.signin {
+            SignIn::ClientCredentials(tokens) => {
+                // Verification required it in this mode; refused if absent.
+                let Some(secret) = credential.bearer() else {
+                    return Err(refused(Code::CredentialMissing));
+                };
+                tokens.bearer(secret).await.map_err(|e| match e {
+                    SignInError::Rejected => refused(Code::BackendRefused),
+                    SignInError::Unreachable(_) | SignInError::Mismatch(_) => {
+                        refused(Code::BackendUnavailable)
+                    }
+                })
+            }
+            SignIn::DeskPass(passes) => {
+                passes
+                    .pass(credential.gate_token())
+                    .await
+                    .map_err(|e| match e {
+                        PassError::Refused { .. } => refused(Code::BackendRefused),
+                        PassError::Unavailable(_) => refused(Code::BackendUnavailable),
+                    })
+            }
+        }
     }
 
     /// What a gateway refusal of a READ answers.
     fn read_failed(&self, e: &GatewayError) -> Answer {
         if *e == GatewayError::Unauthenticated {
-            self.tokens.rejected();
+            self.signin.rejected();
         }
         match e {
             GatewayError::NotFound => refused(Code::DeskNotFound),
@@ -509,7 +532,7 @@ impl Backend {
     ) -> Answer {
         if reissue {
             if matches!(e, GatewayError::Unauthenticated) {
-                self.tokens.rejected();
+                self.signin.rejected();
             }
             tracing::warn!(request_id = %a.verified().request_id, desk, error = ?e, "reissueRefusedDeskKept");
             return Answer::running(&a.verified().request_id);
@@ -536,7 +559,7 @@ impl Backend {
                 ..
             } => Code::VersionConflict,
             GatewayError::Unauthenticated => {
-                self.tokens.rejected();
+                self.signin.rejected();
                 Code::BackendRefused
             }
             _ => Code::BackendRefused,

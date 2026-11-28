@@ -14,7 +14,7 @@ use crate::claims::Claims;
 use crate::digest_cmd::policy_digest;
 use crate::enforce::{CreateBody, PolicySetBody};
 use crate::gateway::Gateway;
-use crate::signin::{Issuer, Tokens};
+use crate::signin::{Issuer, SignIn, Tokens};
 use crate::token::{Admitted, Verified};
 
 const IMAGE: &str =
@@ -105,7 +105,7 @@ pub(crate) async fn world() -> World {
     let enc = fake_enclave::start(dir.path());
     let b = Backend {
         gateway: Gateway::over_test_channel(ch, "desks"),
-        tokens,
+        signin: SignIn::ClientCredentials(Box::new(tokens)),
         claims: Claims::beside(&dir.path().join("backend.sock"), uid()),
         // No record: a driver test concludes with nothing to write first.
         records: super::Records::Unrecorded,
