@@ -83,6 +83,14 @@ pub struct State {
     pub seen: Vec<Seen>,
     /// Every `jti` accepted: a second use is refused `replayed`.
     pub jtis: HashSet<String>,
+    /// Each pass answered is `<pass>-<n>`, n counting from 1.
+    pub numbered: bool,
+    /// How many passes were answered.
+    pub issued: usize,
+    /// Told each pass answered and its stated lifetime, as it is answered:
+    /// a test hands it to the fake desk backend.
+    #[allow(clippy::type_complexity)]
+    pub on_issue: Option<Box<dyn Fn(&str, Option<u64>) + Send>>,
 }
 
 pub type Shared = Arc<Mutex<State>>;
@@ -300,8 +308,17 @@ fn decide(s: &mut State, seen: &mut Seen) -> (u16, Value, String) {
             .to_string();
         return (status, body, why);
     }
+    s.issued += 1;
+    let pass = if s.numbered {
+        format!("{}-{}", s.pass, s.issued)
+    } else {
+        s.pass.clone()
+    };
+    if let Some(tell) = &s.on_issue {
+        tell(&pass, s.expires_in);
+    }
     let mut body = json!({
-        "access_token": s.pass,
+        "access_token": pass,
         "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
         "token_type": "Bearer",
         "scope": ADMIN_SCOPE,
@@ -386,6 +403,9 @@ fn state(
         planted: VecDeque::new(),
         seen: Vec::new(),
         jtis: HashSet::new(),
+        numbered: false,
+        issued: 0,
+        on_issue: None,
     }))
 }
 

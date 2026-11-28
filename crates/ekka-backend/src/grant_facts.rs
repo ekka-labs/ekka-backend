@@ -113,7 +113,7 @@ impl Backend {
 
     /// One provider's digest, read and computed exactly as a create checks
     /// it, or why there is none.
-    async fn provider_fact(&self, bearer: &str, name: &str) -> Fact {
+    async fn provider_fact(&self, bearer: &crate::signin::Bearer, name: &str) -> Fact {
         match providers::read(&self.gateway, bearer, name).await {
             Ok((p, profile)) => match providers::config_digest(name, &p, &profile) {
                 Ok(d) => Fact::Digest(d),

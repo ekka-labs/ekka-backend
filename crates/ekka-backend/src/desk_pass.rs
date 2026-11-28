@@ -30,23 +30,32 @@
 //!   assertion;
 //! - a pass used for another Gate Token: a pass is kept in memory only, by
 //!   the id of the Gate Token it was issued for, and used again only for that
-//!   id, until [`PASS_EARLY`] before the earlier of its own expiry and the
-//!   Gate Token's;
+//!   id;
+//! - a pass sent past its deadline: [`PASS_EARLY`] before the earlier of its
+//!   stated lifetime, counted from BEFORE its exchange was sent, and the Gate
+//!   Token's end. The deadline travels with the pass ([`Pass`]) and is checked
+//!   before every call to the gateway (`signin::Bearer`): a pass past it is
+//!   exchanged again for the same Gate Token while that has more than
+//!   [`PASS_EARLY`] left, and otherwise nothing more is sent;
 //! - a secret in a log line or an error: not the pass, the assertion, the
 //!   envelope or the key. A refusal is logged by its HTTP status and Govern's
 //!   `code` and `reason`, each only when it is one plain word.
 //!
 //! THE KEY FILE (`signin.key_path`), read once at start: an unencrypted
 //! PKCS#8 PEM (`BEGIN PRIVATE KEY`) holding a P-256 key with its public key,
-//! as OpenSSL's `genpkey` and rcgen write it. It is refused, and the adapter
-//! does not start, unless it is a regular file (a symlink is refused, and it
-//! is opened without following one), owned by this process's user, and
-//! closed to group and others (mode 0600 or 0400).
+//! as OpenSSL's `genpkey` and rcgen write it. It is opened from `/` one name
+//! at a time, each inside the folder opened before it, never following a
+//! symbolic link at any step (on macOS `/var` and `/tmp` are links into
+//! `/private`, so the key is named by its real path). It is refused, and the
+//! adapter does not start, unless what was opened is a regular file owned by
+//! this process's user and closed to group and others (mode 0600 or 0400).
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::io::Read as _;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -107,12 +116,67 @@ impl std::fmt::Debug for AdapterKey {
     }
 }
 
-/// The flags the key file is opened with: never through a link, and never
-/// waiting on a pipe.
-fn open_flags() -> i32 {
-    #[allow(clippy::cast_possible_wrap)]
-    let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
-    flags
+/// Why a name could not be opened inside `parent`: a symbolic link, named
+/// with where it leads, or the error itself.
+fn refused_step(
+    shown: &std::path::Display<'_>,
+    parent: &OwnedFd,
+    name: &OsStr,
+    walked: &Path,
+    e: rustix::io::Errno,
+) -> String {
+    if rustix::fs::readlinkat(parent, name, Vec::new()).is_ok() {
+        let real = std::fs::canonicalize(walked)
+            .map_or_else(|_| "elsewhere".to_string(), |r| r.display().to_string());
+        return format!(
+            "KEY_UNSAFE: {shown}: {} is a symlink (to {real}); name the key by its real path",
+            walked.display()
+        );
+    }
+    format!("KEY_UNREADABLE: {shown}: {}: {e}", walked.display())
+}
+
+/// Open `path` for reading without following a symbolic link at ANY step:
+/// from `/`, each folder is opened by name inside the one opened before it
+/// (`O_DIRECTORY | O_NOFOLLOW`), and the file last (`O_NOFOLLOW`, and
+/// `O_NONBLOCK` so a pipe never holds the start). `O_NOFOLLOW` on the whole
+/// path would cover its last name only.
+fn open_without_links(path: &Path) -> Result<std::fs::File, String> {
+    use rustix::fs::{openat, Mode, OFlags};
+    let shown = path.display();
+    let plain = || format!("KEY_UNSAFE: {shown} is not an absolute path of plain names");
+    if !path.is_absolute() {
+        return Err(plain());
+    }
+    let mut names = Vec::new();
+    for c in path.components() {
+        match c {
+            Component::RootDir => {}
+            Component::Normal(n) => names.push(n),
+            _ => return Err(plain()),
+        }
+    }
+    let Some((file, folders)) = names.split_last() else {
+        return Err(format!("KEY_UNSAFE: {shown} names no file"));
+    };
+    let mut dir = rustix::fs::open(
+        "/",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| format!("KEY_UNREADABLE: {shown}: /: {e}"))?;
+    let mut walked = PathBuf::from("/");
+    for name in folders {
+        walked.push(name);
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        dir = openat(&dir, *name, flags, Mode::empty())
+            .map_err(|e| refused_step(&shown, &dir, name, &walked, e))?;
+    }
+    walked.push(file);
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let fd = openat(&dir, *file, flags, Mode::empty())
+        .map_err(|e| refused_step(&shown, &dir, file, &walked, e))?;
+    Ok(std::fs::File::from(fd))
 }
 
 /// The DER inside one unencrypted PKCS#8 PEM block.
@@ -147,17 +211,8 @@ impl AdapterKey {
     /// open to group or others) or `KEY_INVALID`: the adapter does not start.
     pub fn load(path: &Path, uid: u32) -> Result<Self, String> {
         let shown = path.display();
-        let first =
-            std::fs::symlink_metadata(path).map_err(|e| format!("KEY_UNREADABLE: {shown}: {e}"))?;
-        if first.file_type().is_symlink() {
-            return Err(format!("KEY_UNSAFE: {shown} is a symlink"));
-        }
-        // What is checked is the file opened, not the name looked at above.
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(open_flags())
-            .open(path)
-            .map_err(|e| format!("KEY_UNREADABLE: {shown}: {e}"))?;
+        // What is checked below is the file opened, by its descriptor.
+        let file = open_without_links(path)?;
         let meta = file
             .metadata()
             .map_err(|e| format!("KEY_UNREADABLE: {shown}: {e}"))?;
@@ -435,12 +490,9 @@ impl Issuer {
         Ok(Zeroizing::new(format!("{input}.{}", b64url(sig))))
     }
 
-    /// One exchange: the Gate Token and a new assertion, for a pass and how
-    /// long it lasts.
-    async fn exchange(
-        &self,
-        gate: &GateToken,
-    ) -> Result<(Zeroizing<String>, Option<u64>), PassError> {
+    /// One exchange: the Gate Token and a new assertion, for a pass and the
+    /// lifetime its answer states.
+    async fn exchange(&self, gate: &GateToken) -> Result<(Zeroizing<String>, Duration), PassError> {
         let assertion = self.assertion(&gate.token_id)?;
         let form = Zeroizing::new(
             url::form_urlencoded::Serializer::new(String::new())
@@ -462,10 +514,16 @@ impl Issuer {
             .send()
             .await
             .map_err(|_| unavailable("did not answer"))?;
+        // THE STATUS DECIDES. A refusal is a refusal however its body reads
+        // (cut short, too large, not JSON): the body only says why, when it
+        // can be read.
         let status = response.status().as_u16();
-        let body = Zeroizing::new(capped(response).await.map_err(|why| unavailable(&why))?);
         if matches!(status, 400 | 401 | 403 | 409) {
-            let r: Refusal = serde_json::from_slice(&body).unwrap_or_default();
+            let r: Refusal = capped(response)
+                .await
+                .ok()
+                .and_then(|b| serde_json::from_slice(&Zeroizing::new(b)).ok())
+                .unwrap_or_default();
             return Err(PassError::Refused {
                 status,
                 code: plain_word(r.code),
@@ -473,13 +531,16 @@ impl Issuer {
             });
         }
         if !(200..300).contains(&status) {
-            let said = serde_json::from_slice::<Refusal>(&body)
+            let said = capped(response)
+                .await
                 .ok()
+                .and_then(|b| serde_json::from_slice::<Refusal>(&b).ok())
                 .and_then(|r| plain_word(r.code))
                 .map(|c| format!(" ({c})"))
                 .unwrap_or_default();
             return Err(unavailable(&format!("answered HTTP {status}{said}")));
         }
+        let body = Zeroizing::new(capped(response).await.map_err(|why| unavailable(&why))?);
         let a: Issued =
             serde_json::from_slice(&body).map_err(|_| unavailable("answered no access_token"))?;
         let pass = Zeroizing::new(a.access_token);
@@ -495,20 +556,41 @@ impl Issuer {
                 "answered a pass that is not a usable bearer token",
             ));
         }
-        Ok((pass, a.expires_in))
+        // Without its lifetime a pass cannot be held to a deadline: never sent.
+        let Some(stated) = a.expires_in else {
+            return Err(unavailable("answered a pass with no expires_in"));
+        };
+        Ok((pass, Duration::from_secs(stated)))
     }
 }
 
-struct Held {
-    pass: Zeroizing<String>,
-    replace_at: Instant,
+/// A pass, and the moment it may no longer be sent: [`PASS_EARLY`] before
+/// the earlier of its stated lifetime (counted from before its exchange was
+/// sent, so never later than Govern's own count) and its Gate Token's end.
+#[derive(Clone)]
+pub struct Pass {
+    pub token: Zeroizing<String>,
+    pub until: Instant,
+}
+
+impl std::fmt::Debug for Pass {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Pass(withheld)")
+    }
+}
+
+/// How long `gate` has left by the wall clock now.
+fn gate_left(gate: &GateToken) -> Duration {
+    (gate.expires_at - Utc::now())
+        .to_std()
+        .unwrap_or(Duration::ZERO)
 }
 
 /// The adapter's passes: each kept for the Gate Token it was issued for.
 pub struct Passes {
     issuer: Issuer,
     backoff: Vec<Duration>,
-    held: Mutex<HashMap<String, Held>>,
+    held: Mutex<HashMap<String, Pass>>,
 }
 
 impl Passes {
@@ -534,54 +616,43 @@ impl Passes {
         &self.issuer
     }
 
-    fn current(&self, token_id: &str) -> Option<Zeroizing<String>> {
+    /// The kept pass for `token_id`, while it is before its deadline.
+    fn current(&self, token_id: &str) -> Option<Pass> {
         let held = self
             .held
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         held.get(token_id)
-            .filter(|h| Instant::now() < h.replace_at)
-            .map(|h| h.pass.clone())
+            .filter(|p| Instant::now() < p.until)
+            .cloned()
     }
 
-    /// Keep `pass` for `gate` until [`PASS_EARLY`] before the earlier of its
-    /// stated lifetime and the Gate Token's end. A pass whose answer stated
-    /// no lifetime, or with less than that left, is used once.
-    fn keep(&self, gate: &GateToken, pass: &Zeroizing<String>, expires_in: Option<u64>) {
-        let Some(stated) = expires_in.map(Duration::from_secs) else {
-            return;
-        };
-        let gate_left = (gate.expires_at - Utc::now())
-            .to_std()
-            .unwrap_or(Duration::ZERO);
-        let life = stated.min(gate_left);
-        if life <= PASS_EARLY {
-            return;
-        }
+    fn keep(&self, gate: &GateToken, pass: &Pass) {
         let now = Instant::now();
         let mut held = self
             .held
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        held.retain(|_, h| h.replace_at > now);
-        if held.len() >= MAX_HELD {
-            return;
+        held.retain(|_, p| p.until > now);
+        if held.len() < MAX_HELD {
+            held.insert(gate.token_id.clone(), pass.clone());
         }
-        held.insert(
-            gate.token_id.clone(),
-            Held {
-                pass: pass.clone(),
-                replace_at: now + life - PASS_EARLY,
-            },
-        );
     }
 
-    /// A pass for the gateway, for the admitted call whose Gate Token is
-    /// `gate`.
+    /// The token of [`Passes::issue`], for tests.
+    #[cfg(test)]
+    pub async fn pass(&self, gate: &GateToken) -> Result<Zeroizing<String>, PassError> {
+        self.issue(gate).await.map(|p| p.token)
+    }
+
+    /// A pass for the gateway, with its deadline, for the admitted call
+    /// whose Gate Token is `gate`: the kept one while it is before its
+    /// deadline, else a new exchange. None when the Gate Token has
+    /// [`PASS_EARLY`] or less left, since no pass for it could be sent.
     ///
     /// # Errors
     /// Why none could be had.
-    pub async fn pass(&self, gate: &GateToken) -> Result<Zeroizing<String>, PassError> {
+    pub async fn issue(&self, gate: &GateToken) -> Result<Pass, PassError> {
         if let Some(p) = self.current(&gate.token_id) {
             return Ok(p);
         }
@@ -590,16 +661,37 @@ impl Passes {
             if let Some(w) = wait {
                 tokio::time::sleep(w).await;
             }
+            // Counted from BEFORE the exchange is sent: the pass cannot have
+            // been issued earlier, so its deadline is never later than its end.
+            let started = Instant::now();
+            let life = gate_left(gate);
+            if life <= PASS_EARLY {
+                last = Some(PassError::Unavailable(format!(
+                    "the operation's Gate Token ends within {} s",
+                    PASS_EARLY.as_secs()
+                )));
+                break;
+            }
             match self.issuer.exchange(gate).await {
-                Ok((pass, expires_in)) => {
+                Ok((token, stated)) => {
+                    let life = stated.min(life);
+                    let until = started + life.saturating_sub(PASS_EARLY);
+                    if life <= PASS_EARLY || Instant::now() >= until {
+                        last = Some(PassError::Unavailable(format!(
+                            "the token endpoint answered a pass that ends within {} s",
+                            PASS_EARLY.as_secs()
+                        )));
+                        break;
+                    }
                     tracing::info!(
                         target: TRACE_TARGET,
                         issuer = %self.issuer.origin_text(),
                         token_id = %gate.token_id,
-                        lifetime_s = %expires_in.map_or_else(|| "none stated".to_string(), |s| s.to_string()),
+                        lifetime_s = stated.as_secs(),
                         "deskPassIssued"
                     );
-                    self.keep(gate, &pass, expires_in);
+                    let pass = Pass { token, until };
+                    self.keep(gate, &pass);
                     return Ok(pass);
                 }
                 Err(e @ PassError::Refused { .. }) => {

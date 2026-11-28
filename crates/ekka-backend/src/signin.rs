@@ -480,7 +480,7 @@ pub enum SignIn {
     /// configured sign-in service.
     ClientCredentials(Box<Tokens>),
     /// `ekka_desk_pass.v1`: a pass from Govern for the call's own Gate Token.
-    DeskPass(Box<crate::desk_pass::Passes>),
+    DeskPass(std::sync::Arc<crate::desk_pass::Passes>),
 }
 
 impl SignIn {
@@ -490,6 +490,80 @@ impl SignIn {
         match self {
             Self::ClientCredentials(t) => t.rejected(),
             Self::DeskPass(p) => p.rejected(),
+        }
+    }
+}
+
+/// What ONE call sends the gateway as `authorization: Bearer`, asked for
+/// before EVERY gateway call (`gateway::Gateway::request`).
+///
+/// Under `client_credentials.v1` it is the token the call signed in with.
+/// Under `ekka_desk_pass.v1` it is a pass with its deadline
+/// (`desk_pass::Pass`): before its deadline it is sent as it is; past it, a
+/// new pass is exchanged for the SAME Gate Token while that has more than 30 s
+/// left, and otherwise nothing is sent (`GatewayError::NoPass`), so a change
+/// already sent is left to recovery. A pass past its deadline is never sent.
+pub struct Bearer {
+    current: tokio::sync::Mutex<(Zeroizing<String>, Option<tokio::time::Instant>)>,
+    renew: Option<(
+        std::sync::Arc<crate::desk_pass::Passes>,
+        std::sync::Arc<crate::token::GateToken>,
+    )>,
+}
+
+impl Bearer {
+    /// A token with no deadline of its own: the client-credentials token.
+    #[must_use]
+    pub fn fixed(token: Zeroizing<String>) -> Self {
+        Self {
+            current: tokio::sync::Mutex::new((token, None)),
+            renew: None,
+        }
+    }
+
+    /// A pass, renewed from `passes` for `gate` once past its deadline.
+    #[must_use]
+    pub fn pass(
+        pass: crate::desk_pass::Pass,
+        passes: std::sync::Arc<crate::desk_pass::Passes>,
+        gate: std::sync::Arc<crate::token::GateToken>,
+    ) -> Self {
+        Self {
+            current: tokio::sync::Mutex::new((pass.token, Some(pass.until))),
+            renew: Some((passes, gate)),
+        }
+    }
+
+    /// The token to send now.
+    ///
+    /// # Errors
+    /// `NoPass`: the pass is past its deadline and none can be had for this
+    /// call's Gate Token. Nothing is sent.
+    pub async fn token(&self) -> Result<Zeroizing<String>, crate::gateway::GatewayError> {
+        let mut current = self.current.lock().await;
+        match current.1 {
+            None => return Ok(current.0.clone()),
+            Some(until) if tokio::time::Instant::now() < until => return Ok(current.0.clone()),
+            Some(_) => {}
+        }
+        let Some((passes, gate)) = &self.renew else {
+            return Err(crate::gateway::GatewayError::NoPass);
+        };
+        match passes.issue(gate).await {
+            Ok(p) => {
+                let token = p.token.clone();
+                *current = (p.token, Some(p.until));
+                Ok(token)
+            }
+            Err(e) => {
+                tracing::warn!(
+                    target: TRACE_TARGET,
+                    token_id = %gate.token_id,
+                    code = e.code(),
+                    "deskPassNotRenewed"
+                );
+                Err(crate::gateway::GatewayError::NoPass)
+            }
         }
     }
 }

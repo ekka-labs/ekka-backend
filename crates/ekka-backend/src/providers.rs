@@ -210,7 +210,7 @@ pub fn platform_profile(
 /// caller drops the token on `UNAUTHENTICATED`).
 pub async fn read(
     gw: &crate::gateway::Gateway,
-    bearer: &str,
+    bearer: &crate::signin::Bearer,
     name: &str,
 ) -> Result<(Provider, ProviderProfile), (Miss, String)> {
     let unreadable = |e: crate::gateway::GatewayError, what: &str| {

@@ -40,7 +40,7 @@ use crate::enforce;
 use crate::gateway::{Gateway, GatewayError};
 use crate::normalize::{message, message_digest, message_json, POLICY};
 use crate::providers;
-use crate::signin::{SignIn, SignInError};
+use crate::signin::{Bearer, SignIn, SignInError};
 use crate::store::PendingRelease;
 use crate::token::Admitted;
 
@@ -172,7 +172,7 @@ impl Backend {
     /// admitted, so no pass is ever asked for a call that was not. A read-back
     /// or a recovery runs inside the CURRENT call and carries its credential
     /// and Gate Token (`recover.rs`).
-    async fn bearer(&self, a: &Admitted) -> Result<zeroize::Zeroizing<String>, Answer> {
+    async fn bearer(&self, a: &Admitted) -> Result<Bearer, Answer> {
         let credential = &a.verified().credential;
         match &self.signin {
             SignIn::ClientCredentials(tokens) => {
@@ -180,21 +180,26 @@ impl Backend {
                 let Some(secret) = credential.bearer() else {
                     return Err(refused(Code::CredentialMissing));
                 };
-                tokens.bearer(secret).await.map_err(|e| match e {
-                    SignInError::Rejected => refused(Code::BackendRefused),
-                    SignInError::Unreachable(_) | SignInError::Mismatch(_) => {
-                        refused(Code::BackendUnavailable)
-                    }
-                })
-            }
-            SignIn::DeskPass(passes) => {
-                passes
-                    .pass(credential.gate_token())
+                tokens
+                    .bearer(secret)
                     .await
+                    .map(Bearer::fixed)
                     .map_err(|e| match e {
-                        PassError::Refused { .. } => refused(Code::BackendRefused),
-                        PassError::Unavailable(_) => refused(Code::BackendUnavailable),
+                        SignInError::Rejected => refused(Code::BackendRefused),
+                        SignInError::Unreachable(_) | SignInError::Mismatch(_) => {
+                            refused(Code::BackendUnavailable)
+                        }
                     })
+            }
+            // The pass carries its deadline, and the Bearer renews it for this
+            // same Gate Token before any gateway call past it.
+            SignIn::DeskPass(passes) => {
+                let gate = credential.gate_token_shared();
+                match passes.issue(&gate).await {
+                    Ok(p) => Ok(Bearer::pass(p, passes.clone(), gate)),
+                    Err(PassError::Refused { .. }) => Err(refused(Code::BackendRefused)),
+                    Err(PassError::Unavailable(_)) => Err(refused(Code::BackendUnavailable)),
+                }
             }
         }
     }
@@ -216,7 +221,7 @@ impl Backend {
     /// What the desk is now: GetSandbox and its loaded policy revision.
     async fn facts(
         &self,
-        bearer: &str,
+        bearer: &Bearer,
         name: &str,
     ) -> Result<Option<(Sandbox, DeskFacts)>, GatewayError> {
         self.facts_with(bearer, name, false).await
@@ -226,7 +231,7 @@ impl Backend {
     /// so no other answer carries it.
     async fn facts_with(
         &self,
-        bearer: &str,
+        bearer: &Bearer,
         name: &str,
         with_policy: bool,
     ) -> Result<Option<(Sandbox, DeskFacts)>, GatewayError> {
@@ -283,7 +288,7 @@ impl Backend {
     }
 
     /// The digest of the desk's providers, as the Enclave pins it.
-    async fn providers_digest(&self, bearer: &str, names: &[String]) -> Option<String> {
+    async fn providers_digest(&self, bearer: &Bearer, names: &[String]) -> Option<String> {
         let mut found = Vec::with_capacity(names.len());
         for n in names {
             let (p, f) = providers::read(&self.gateway, bearer, n).await.ok()?;
@@ -562,6 +567,8 @@ impl Backend {
                 self.signin.rejected();
                 Code::BackendRefused
             }
+            // Not sent: the pass ran out and none could be had. Nothing changed.
+            GatewayError::NoPass => Code::BackendUnavailable,
             _ => Code::BackendRefused,
         };
         self.refuse_claimed(a, desk, code).await
@@ -586,7 +593,7 @@ impl Backend {
     async fn settle<F>(
         &self,
         a: &Admitted,
-        bearer: &str,
+        bearer: &Bearer,
         name: &str,
         done: F,
     ) -> Result<Option<Option<(Sandbox, DeskFacts)>>, GatewayError>
@@ -606,9 +613,13 @@ impl Backend {
             match read {
                 Ok(now) if done(now.as_ref()) => return Ok(Some(now)),
                 Ok(_) => failed = None,
-                Err(e @ (GatewayError::Unauthenticated | GatewayError::PermissionDenied)) => {
-                    return Err(e)
-                }
+                // A refused token, or no pass to send, will not pass by
+                // waiting: the change stays running, left to recovery.
+                Err(
+                    e @ (GatewayError::Unauthenticated
+                    | GatewayError::PermissionDenied
+                    | GatewayError::NoPass),
+                ) => return Err(e),
                 Err(e) => {
                     if failed.is_none() {
                         tracing::info!(desk = %name, error = %e, "settleReadNotYet");
@@ -636,7 +647,7 @@ impl Backend {
         read: Result<Option<Option<(Sandbox, DeskFacts)>>, GatewayError>,
         matches: impl Fn(&Sandbox, &DeskFacts) -> bool,
         providers_moved: bool,
-        bearer: &str,
+        bearer: &Bearer,
         stopped: bool,
     ) -> Answer {
         match read {
@@ -770,7 +781,7 @@ impl Backend {
     async fn create_send(
         &self,
         a: &Admitted,
-        bearer: &str,
+        bearer: &Bearer,
         body: &enforce::CreateBody,
         policy: Option<SandboxPolicy>,
         send: Option<&dyn Notes>,
@@ -879,7 +890,7 @@ impl Backend {
     /// change stays running.
     async fn providers_still_approved(
         &self,
-        bearer: &str,
+        bearer: &Bearer,
         names: &[String],
         pins: Option<&std::collections::BTreeMap<String, String>>,
     ) -> Result<bool, GatewayError> {
@@ -937,7 +948,7 @@ impl Backend {
     async fn delete_send(
         &self,
         a: &Admitted,
-        bearer: &str,
+        bearer: &Bearer,
         name: &str,
         id: String,
         send: Option<&dyn Notes>,
@@ -1002,7 +1013,7 @@ impl Backend {
     async fn stop_or_start_send(
         &self,
         a: &Admitted,
-        bearer: &str,
+        bearer: &Bearer,
         name: &str,
         start: bool,
         send: Option<&dyn Notes>,
@@ -1095,7 +1106,7 @@ impl Backend {
     async fn policy_send(
         &self,
         a: &Admitted,
-        bearer: &str,
+        bearer: &Bearer,
         name: &str,
         policy: SandboxPolicy,
         expected: u64,
@@ -1171,7 +1182,7 @@ impl Backend {
     async fn detach_send(
         &self,
         a: &Admitted,
-        bearer: &str,
+        bearer: &Bearer,
         name: &str,
         provider: &str,
         expected: u64,

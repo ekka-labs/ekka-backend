@@ -198,15 +198,27 @@ every assertion, `ekka_gateway_id` (`gateway_id`) and `ekka_gate_token_id`
   call whose Gate Token was verified and consumed. A call with no Gate Token,
   or one for another organization or API gate, is refused before that, and
   asks for no pass.
-- **Refusals.** A 400, 401, 403 or 409 is the call's answer at once,
+- **Refusals.** The HTTP status decides, whatever the body says or however
+  it reads. A 400, 401, 403 or 409 is the call's answer at once,
   `BACKEND_REFUSED`, and is never retried. A 503 or no answer is asked twice
   more, each time with a new assertion, then answers `BACKEND_UNAVAILABLE`.
   Nothing reaches the desk backend, and no desk is claimed, without a pass.
-- **Reuse.** A pass is used again only for the same Gate Token id, and only
-  until 30 s before the earlier of its `expires_in` and the Gate Token's
-  `expires_at`; a pass that states no lifetime is used once. So a pass is
-  never used for another operation. A read-back or a recovery runs inside the
-  current call, under that call's own Gate Token.
+- **Deadline.** A pass carries its deadline: 30 s before the earlier of its
+  `expires_in`, counted from before its exchange was sent, and the Gate
+  Token's `expires_at`. The deadline is checked before EVERY call to the desk
+  backend. Past it, a new pass is exchanged for the same Gate Token while that
+  has more than 30 s left; otherwise nothing more is sent, and a change
+  already sent answers `running`, its desk held for recovery. A pass past its
+  deadline is never sent, and a pass whose answer states no `expires_in` is
+  never used.
+- **Reuse.** A pass is used again only for the same Gate Token id, before its
+  deadline, so never for another operation.
+- **Recovery.** A read-back or a recovery runs inside the current call, under
+  that call's own Gate Token: a change re-issued by recovery is sent with a
+  pass exchanged for the call that found it, since its own Gate Token has
+  usually expired. Each re-issue is logged (`operationReissued`) with the
+  original operation id and its stored Gate Token id beside the current
+  call's Gate Token id.
 - **Logs.** A refusal is logged by HTTP status and Govern's `code` and
   `reason`, each only when it is one plain word.
 
@@ -215,10 +227,12 @@ key in unencrypted PKCS#8 PEM (`BEGIN PRIVATE KEY`) that carries its public
 key, as `openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256` and
 rcgen's `KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)` with `serialize_pem()`
 write it. A SEC1 key (`BEGIN EC PRIVATE KEY`) or an encrypted one is refused
-(`KEY_INVALID`). It must be a regular file, never a symlink (it is opened
-without following one), owned by the user the adapter runs as, and closed to
-group and others: mode 0600 or 0400. Otherwise the adapter does not start
-(`KEY_UNSAFE`, naming the fix).
+(`KEY_INVALID`). It is opened from `/` one name at a time, each inside the
+folder opened before it, and a symbolic link at ANY step is refused, naming
+where it leads: on macOS `/var` and `/tmp` are links, so the key is named
+under `/private/var`. What was opened must be a regular file owned by the
+user the adapter runs as and closed to group and others: mode 0600 or 0400.
+Otherwise the adapter does not start (`KEY_UNSAFE`, naming the fix).
 
 Its public half is what the desk backend's registration with Govern sends as
 `adapter_public_jwk`: `{"kty": "EC", "crv": "P-256", "x": "<base64url>", "y": "<base64url>"}`.

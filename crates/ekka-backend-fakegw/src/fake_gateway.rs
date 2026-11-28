@@ -33,6 +33,10 @@ pub struct State {
     pub calls: Vec<String>,
     /// Every `authorization` value received.
     pub seen_tokens: Vec<String>,
+    /// Passes also accepted, each until its instant; one presented after it
+    /// is refused and counted in `late_passes`.
+    pub passes: BTreeMap<String, std::time::Instant>,
+    pub late_passes: usize,
     /// Provider records in the desk workspace, by name.
     pub providers: BTreeMap<String, Provider>,
     /// Profiles by (workspace, id); "" is what the workspace's list sees as
@@ -132,9 +136,19 @@ pub(crate) fn authorized<T>(st: &Shared, r: &Request<T>) -> Result<(), Status> {
     let mut s = st.lock().unwrap();
     s.seen_tokens.push(got.clone());
     if got == format!("Bearer {}", s.token) {
-        Ok(())
-    } else {
-        Err(Status::unauthenticated("bad token"))
+        return Ok(());
+    }
+    let until = got
+        .strip_prefix("Bearer ")
+        .and_then(|p| s.passes.get(p))
+        .copied();
+    match until {
+        Some(t) if std::time::Instant::now() < t => Ok(()),
+        Some(_) => {
+            s.late_passes += 1;
+            Err(Status::unauthenticated("pass past its end"))
+        }
+        None => Err(Status::unauthenticated("bad token")),
     }
 }
 

@@ -221,6 +221,12 @@ impl Credential {
     pub fn gate_token(&self) -> &GateToken {
         &self.gate
     }
+
+    /// The same, shared: a pass renewed later in the call is exchanged for it.
+    #[must_use]
+    pub fn gate_token_shared(&self) -> Arc<GateToken> {
+        self.gate.clone()
+    }
 }
 
 impl std::fmt::Debug for Credential {

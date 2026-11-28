@@ -167,13 +167,9 @@ fn backend(c: &config::Config, uid: u32) -> Result<(signin::SignIn, gateway::Gat
             key_path,
         } => {
             let key = desk_pass::AdapterKey::load(key_path, uid)?;
-            signin::SignIn::DeskPass(Box::new(desk_pass::Passes::new(desk_pass::Issuer::new(
-                &g.issuer,
-                installation_id,
-                gateway_id,
-                key,
-                ca.as_deref(),
-            )?)))
+            signin::SignIn::DeskPass(std::sync::Arc::new(desk_pass::Passes::new(
+                desk_pass::Issuer::new(&g.issuer, installation_id, gateway_id, key, ca.as_deref())?,
+            )))
         }
     };
     let gw = gateway::Gateway::connect(&g.url, ca.as_deref(), &g.workspace)?;

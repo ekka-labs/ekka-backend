@@ -216,6 +216,8 @@ struct Grant {
     tenant: String,
     /// The API gate the token is for.
     instance: String,
+    /// How long the token lasts from its signing.
+    lasts: chrono::Duration,
 }
 
 impl Grant {
@@ -225,6 +227,7 @@ impl Grant {
             grant: Some(grant.clone()),
             tenant: ORG.into(),
             instance: INSTANCE.into(),
+            lasts: chrono::Duration::minutes(25),
         }
     }
     fn read() -> Self {
@@ -233,6 +236,7 @@ impl Grant {
             grant: None,
             tenant: ORG.into(),
             instance: INSTANCE.into(),
+            lasts: chrono::Duration::minutes(25),
         }
     }
 }
@@ -251,7 +255,7 @@ fn gate_token(g: &Grant, body: &[u8]) -> String {
         "issuer": "ekka-govern",
         "issuer_kind": "govern",
         "issued_at": at(now - chrono::Duration::seconds(60)),
-        "expires_at": at(now + chrono::Duration::minutes(25)),
+        "expires_at": at(now + g.lasts),
         "tenant_id": g.tenant,
         "run_id": RUN,
         "scope": { "contract": "ekka.gate.api.v1", "instance": g.instance, "resource": "apis/desks", "op": g.op },
@@ -479,7 +483,11 @@ impl Harness {
                 .prefix("ekk")
                 .tempdir_in("/tmp")
                 .unwrap();
-            let key_path = kd.path().join("adapter-key.pem");
+            // Named by its real path: the key is opened without following a
+            // link at any step, and on macOS /tmp is a link.
+            let key_path = std::fs::canonicalize(kd.path())
+                .unwrap()
+                .join("adapter-key.pem");
             std::fs::write(&key_path, &pem).unwrap();
             set_mode(&key_path, key_mode);
             signin_block = Some(json!({
@@ -810,9 +818,12 @@ impl Harness {
             }
         }
         let seen = self.gw.lock().unwrap().seen_tokens.clone();
+        let sent = format!("Bearer {}", self.gateway_token);
+        // A desk pass may be numbered, one per exchange (`fake_govern`).
+        let numbered = format!("{sent}-");
         assert!(
             seen.iter()
-                .all(|t| *t == format!("Bearer {}", self.gateway_token)),
+                .all(|t| *t == sent || (self.govern.is_some() && t.starts_with(&numbered))),
             "the gateway got only the minted token or the pass: {seen:?}"
         );
     }
@@ -2343,7 +2354,9 @@ async fn a_key_file_others_can_read_stops_the_adapter_before_it_listens() {
         |_| {},
     )
     .await;
-    let key = h.key_dir.as_ref().unwrap().path().join("adapter-key.pem");
+    let key = std::fs::canonicalize(h.key_dir.as_ref().unwrap().path())
+        .unwrap()
+        .join("adapter-key.pem");
     for mode in [0o644, 0o640, 0o604] {
         set_mode(&key, mode);
         let (status, err, _) =
@@ -2386,7 +2399,9 @@ async fn public_key_prints_the_registered_key_and_a_client_secret_command_is_ref
         "never the private key"
     );
 
-    let key = h.key_dir.as_ref().unwrap().path().join("adapter-key.pem");
+    let key = std::fs::canonicalize(h.key_dir.as_ref().unwrap().path())
+        .unwrap()
+        .join("adapter-key.pem");
     set_mode(&key, 0o644);
     let (status, err, _) = run_to_end(&["public-key".as_ref(), "--config".as_ref(), cfg]).await;
     assert_eq!(status.code(), Some(2), "{err}");
@@ -2413,4 +2428,146 @@ async fn public_key_prints_the_registered_key_and_a_client_secret_command_is_ref
     .await;
     assert_eq!(status.code(), Some(2), "{err}");
     assert!(err.starts_with("SIGNIN_MODE"), "{err}");
+}
+
+/// A PASS IS NEVER SENT PAST ITS END. A pass stated to last 31 s is good
+/// for 1 s (its last 30 s are never used), and a create's read-back runs
+/// longer than that: before each call past the pass's deadline, a new pass
+/// is exchanged for the SAME Gate Token. The desk backend here takes each pass
+/// only until 29.8 s before its stated end and counts any sent later.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_that_ends_during_a_change_is_renewed_and_never_sent_past_its_end() {
+    let mut h = Harness::start_desk_pass(SignIn::desk_pass()).await;
+    {
+        let gw = h.gw.clone();
+        let mut g = govern(&h);
+        g.numbered = true;
+        g.expires_in = Some(31);
+        g.on_issue = Some(Box::new(move |pass, life| {
+            let left = Duration::from_secs(life.unwrap_or(0))
+                .saturating_sub(Duration::from_millis(29_800));
+            gw.lock()
+                .unwrap()
+                .passes
+                .insert(pass.to_string(), Instant::now() + left);
+        }));
+    }
+    // The created desk's policy shows on the 10th read: about 2.5 s of reads.
+    h.gw.lock().unwrap().create_loads_on_read = Some(10);
+    let body = h.create_body(base_policy());
+    let mut c = h.call(
+        "POST",
+        "/v1/desks",
+        Some(&body),
+        Grant::write(&h.grant.clone()),
+    );
+    let token = gate_token(&c.grant, &c.body);
+    c.gate_token = Some(token.clone());
+    h.send(&c).await.assert_ready();
+    assert_eq!(
+        h.gw.lock().unwrap().late_passes,
+        0,
+        "no pass was sent past its end"
+    );
+    {
+        let g = govern(&h);
+        assert!(
+            g.exchanges() >= 2,
+            "renewed during the change: {} exchange(s)",
+            g.exchanges()
+        );
+        for seen in &g.seen {
+            assert_eq!(seen.status, 200, "{}", seen.why);
+            assert_eq!(
+                seen.assertion_claims["ekka_gate_token_id"],
+                token_id_of(&token),
+                "the same Gate Token"
+            );
+        }
+    }
+    h.assert_no_secret_shown();
+}
+
+/// A GATE TOKEN THAT ENDS DURING A CHANGE: its pass cannot be renewed once
+/// the Gate Token has 30 s or less left, so after the create is sent, the
+/// read-back stops there. Nothing more is sent, the create answers
+/// `running`, and its desk stays held for recovery, which the next call
+/// (with its own Gate Token) carries out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_whose_gate_token_ends_during_it_sends_nothing_more_and_is_left_to_recovery() {
+    let mut h = Harness::start_desk_pass(SignIn::desk_pass()).await;
+    // The created desk's policy shows on the 16th read: about 4 s of reads.
+    h.gw.lock().unwrap().create_loads_on_read = Some(16);
+    let body = h.create_body(base_policy());
+    let mut grant = Grant::write(&h.grant.clone());
+    grant.lasts = chrono::Duration::milliseconds(32_000);
+    let c = h.call("POST", "/v1/desks", Some(&body), grant);
+    let rid = request_id_of(&h.gateway_url, &c.operation_id);
+    h.send(&c).await.assert_running(&rid);
+    assert_eq!(
+        h.held(),
+        Some(rid.clone()),
+        "the desk stays held, for recovery"
+    );
+    assert_eq!(
+        govern(&h).exchanges(),
+        1,
+        "no pass is asked for a Gate Token ending within 30 s"
+    );
+    assert_eq!(h.mutations(), [("CreateSandbox".to_string(), rid.clone())]);
+    h.status().await.assert_ready();
+    assert_eq!(h.held(), None, "recovered by the next call, and released");
+    h.assert_no_secret_shown();
+}
+
+/// RECOVERY UNDER THE CURRENT CALL'S GATE TOKEN, joined up in the log: a
+/// change whose reply was lost is re-issued by the next call for its desk,
+/// with a pass exchanged for THAT call's Gate Token (the stored one has
+/// expired by the time recovery usually runs). The re-issue is logged with
+/// the original operation id and its stored Gate Token id beside the current
+/// call's Gate Token id.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reissue_logs_the_original_operation_and_both_gate_tokens() {
+    let mut h = Harness::start_desk_pass(SignIn::desk_pass()).await;
+    h.gw.lock()
+        .unwrap()
+        .lose_reply
+        .insert("CreateSandbox".into());
+    let body = h.create_body(base_policy());
+    let mut c = h.call(
+        "POST",
+        "/v1/desks",
+        Some(&body),
+        Grant::write(&h.grant.clone()),
+    );
+    let stored = gate_token(&c.grant, &c.body);
+    c.gate_token = Some(stored.clone());
+    let rid = request_id_of(&h.gateway_url, &c.operation_id);
+    h.send(&c).await.assert_running(&rid);
+    h.gw.lock().unwrap().lose_reply.clear();
+
+    let mut s = h.call("GET", &format!("/v1/desks/{DESK}"), None, Grant::read());
+    let current = gate_token(&s.grant, &s.body);
+    s.gate_token = Some(current.clone());
+    h.send(&s).await.assert_ready();
+    assert_eq!(h.held(), None, "settled and released");
+
+    let logs = h.logs_with_answers(2);
+    let line = logs
+        .lines()
+        .find(|l| l.contains("\"operationReissued\""))
+        .unwrap_or_else(|| panic!("no re-issue was logged: {logs}"));
+    let f = &serde_json::from_str::<Value>(line).unwrap()["fields"];
+    assert_eq!(f["request_id"], rid.as_str(), "{line}");
+    assert_eq!(f["operation_id"], c.operation_id.as_str(), "{line}");
+    assert_eq!(f["stored_token_id"], token_id_of(&stored), "{line}");
+    assert_eq!(f["current_token_id"], token_id_of(&current), "{line}");
+    let g = govern(&h);
+    assert_eq!(
+        g.seen.last().unwrap().assertion_claims["ekka_gate_token_id"],
+        token_id_of(&current),
+        "the re-issue's pass is the current call's"
+    );
+    drop(g);
+    h.assert_no_secret_shown();
 }

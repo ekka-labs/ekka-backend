@@ -21,10 +21,18 @@ fn uid() -> u32 {
     rustix::process::geteuid().as_raw()
 }
 
-/// `pem` in a file of its own, at `mode`.
-fn key_file(pem: &str, mode: u32) -> (tempfile::TempDir, std::path::PathBuf) {
+/// A new folder, and its REAL path: the key is opened without following a
+/// link at any step, and on macOS the temporary folder is under `/var`, a link.
+fn real_dir() -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("adapter-key.pem");
+    let real = std::fs::canonicalize(dir.path()).unwrap();
+    (dir, real)
+}
+
+/// `pem` in a file of its own, at `mode`, named by its real path.
+fn key_file(pem: &str, mode: u32) -> (tempfile::TempDir, std::path::PathBuf) {
+    let (dir, real) = real_dir();
+    let path = real.join("adapter-key.pem");
     std::fs::write(&path, pem).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
     (dir, path)
@@ -109,8 +117,9 @@ fn a_key_file_open_to_group_or_others_is_refused() {
 #[test]
 fn a_symlinked_key_another_users_key_or_no_file_is_refused() {
     let (pem, _, _) = fake_govern::adapter_key();
-    let (dir, path) = key_file(&pem, 0o600);
-    let link = dir.path().join("link.pem");
+    let (_dir, path) = key_file(&pem, 0o600);
+    let dir = path.parent().unwrap().to_path_buf();
+    let link = dir.join("link.pem");
     std::os::unix::fs::symlink(&path, &link).unwrap();
     let e = AdapterKey::load(&link, uid()).unwrap_err();
     assert!(e.starts_with("KEY_UNSAFE") && e.contains("symlink"), "{e}");
@@ -123,13 +132,13 @@ fn a_symlinked_key_another_users_key_or_no_file_is_refused() {
         "{e}"
     );
 
-    let e = AdapterKey::load(dir.path(), uid()).unwrap_err();
+    let e = AdapterKey::load(&dir, uid()).unwrap_err();
     assert!(
         e.starts_with("KEY_UNSAFE") && e.contains("not a regular file"),
         "{e}"
     );
 
-    let e = AdapterKey::load(&dir.path().join("missing.pem"), uid()).unwrap_err();
+    let e = AdapterKey::load(&dir.join("missing.pem"), uid()).unwrap_err();
     assert!(e.starts_with("KEY_UNREADABLE"), "{e}");
 }
 
@@ -402,39 +411,41 @@ async fn a_pass_is_used_again_only_for_its_own_gate_token_and_before_it_ends() {
         .unwrap();
     assert_eq!(exchanges(), 2, "another Gate Token: never the kept pass");
 
-    // Its Gate Token ends in 20 s: the pass is not kept.
+    // Its Gate Token ends in 20 s: no pass could be sent before its
+    // deadline, so none is asked for.
     let short = gate(
         "9a1e0f3c-8888-4b2a-8c3d-4e5f6a7b8c9d",
         chrono::Duration::seconds(20),
     );
-    passes.pass(&short).await.unwrap();
-    passes.pass(&short).await.unwrap();
-    assert_eq!(exchanges(), 4);
+    let e = passes.pass(&short).await.unwrap_err();
+    assert!(e.to_string().contains("Gate Token ends within 30 s"), "{e}");
+    assert_eq!(exchanges(), 2);
 
     // A pass stated to last 31 s is kept for 1 s.
     govern.lock().unwrap().expires_in = Some(31);
     let brief = gate("9a1e0f3c-9999-4b2a-8c3d-4e5f6a7b8c9d", minutes(25));
     passes.pass(&brief).await.unwrap();
     passes.pass(&brief).await.unwrap();
-    assert_eq!(exchanges(), 5);
+    assert_eq!(exchanges(), 3);
     tokio::time::sleep(Duration::from_millis(1100)).await;
     passes.pass(&brief).await.unwrap();
-    assert_eq!(exchanges(), 6, "past its end less the margin: asked again");
+    assert_eq!(exchanges(), 4, "past its end less the margin: asked again");
 
-    // No lifetime stated: used once.
+    // No lifetime stated: it cannot be held to a deadline, so it is never
+    // used (asked three times in all, as an answer with nothing usable is).
     govern.lock().unwrap().expires_in = None;
     let unstated = gate("9a1e0f3c-aaaa-4b2a-8c3d-4e5f6a7b8c9d", minutes(25));
-    passes.pass(&unstated).await.unwrap();
-    passes.pass(&unstated).await.unwrap();
-    assert_eq!(exchanges(), 8);
+    let e = passes.pass(&unstated).await.unwrap_err();
+    assert!(e.to_string().contains("no expires_in"), "{e}");
+    assert_eq!(exchanges(), 7);
 
     // The gateway refused a pass: nothing kept is used again.
     govern.lock().unwrap().expires_in = Some(300);
     passes.pass(&a).await.unwrap();
-    assert_eq!(exchanges(), 8, "still kept");
+    assert_eq!(exchanges(), 7, "still kept");
     passes.rejected();
     passes.pass(&a).await.unwrap();
-    assert_eq!(exchanges(), 9);
+    assert_eq!(exchanges(), 8);
 }
 
 /// The issuer must be https, as the client-credentials issuer must.
@@ -451,4 +462,139 @@ fn the_issuer_is_https_only() {
     .err()
     .unwrap();
     assert!(e.contains("https"), "{e}");
+}
+
+/// THE STATUS DECIDES: a 401 whose body cannot be read (here, larger than
+/// any answer is read) is still a refusal, asked once, never taken for an
+/// issuer that did not answer and asked again.
+#[tokio::test]
+async fn a_refusal_whose_body_cannot_be_read_is_still_a_refusal_asked_once() {
+    let (pem, _, _) = fake_govern::adapter_key();
+    let (govern, passes) = world(&pem, &pem).await;
+    for status in [400, 401, 403, 409] {
+        let before = govern.lock().unwrap().exchanges();
+        govern.lock().unwrap().planted.extend(std::iter::repeat_n(
+            (
+                status,
+                json!({ "error": "x", "padding": "p".repeat(70 * 1024) }),
+            ),
+            3,
+        ));
+        let e = passes
+            .pass(&gate(
+                &format!("9a1e0f3c-{status:04}-4b2a-8c3d-4e5f6a7b8c9d"),
+                minutes(25),
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            e,
+            PassError::Refused {
+                status,
+                code: None,
+                reason: None
+            },
+            "HTTP {status}"
+        );
+        let mut s = govern.lock().unwrap();
+        assert_eq!(s.exchanges() - before, 1, "HTTP {status} is asked once");
+        s.planted.clear();
+    }
+}
+
+/// A LINK ANYWHERE ON THE WAY: a key named through a folder that is a
+/// symbolic link is refused, naming the link and where it leads, though the
+/// file itself is not a link (`O_NOFOLLOW` on the whole path would miss it).
+#[test]
+fn a_key_named_through_a_symlinked_folder_is_refused_naming_its_real_path() {
+    let (pem, _, _) = fake_govern::adapter_key();
+    let (_dir, real) = real_dir();
+    let keys = real.join("keys");
+    std::fs::create_dir(&keys).unwrap();
+    let path = keys.join("adapter-key.pem");
+    std::fs::write(&path, &pem).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    AdapterKey::load(&path, uid()).unwrap();
+    let link = real.join("via");
+    std::os::unix::fs::symlink(&keys, &link).unwrap();
+    let e = AdapterKey::load(&link.join("adapter-key.pem"), uid()).unwrap_err();
+    assert!(e.starts_with("KEY_UNSAFE"), "{e}");
+    assert!(
+        e.contains(&format!(
+            "{} is a symlink (to {})",
+            link.display(),
+            keys.display()
+        )),
+        "{e}"
+    );
+}
+
+/// On macOS `/var` is a link into `/private/var`: a key named under `/var` is
+/// refused, and the refusal names `/private/var`, the path to write instead.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_key_named_under_var_on_macos_is_refused_naming_private_var() {
+    let (pem, _, _) = fake_govern::adapter_key();
+    let (_dir, path) = key_file(&pem, 0o600);
+    let via_var =
+        std::path::PathBuf::from(path.to_str().unwrap().strip_prefix("/private").unwrap());
+    assert!(via_var.starts_with("/var"), "{}", via_var.display());
+    let e = AdapterKey::load(&via_var, uid()).unwrap_err();
+    assert!(
+        e.starts_with("KEY_UNSAFE") && e.contains("/var is a symlink (to /private/var)"),
+        "{e}"
+    );
+}
+
+/// A PASS PAST ITS DEADLINE IS NEVER SENT: the bearer renews it for the same
+/// Gate Token, and when that Gate Token has 30 s or less left, it gives
+/// nothing to send.
+#[tokio::test]
+async fn a_bearer_renews_a_pass_past_its_deadline_or_gives_nothing_to_send() {
+    use crate::signin::Bearer;
+    let (pem, _, _) = fake_govern::adapter_key();
+    let (govern, passes) = world(&pem, &pem).await;
+    let passes = std::sync::Arc::new(passes);
+    govern.lock().unwrap().expires_in = Some(31);
+    let g = std::sync::Arc::new(gate("9a1e0f3c-bbbb-4b2a-8c3d-4e5f6a7b8c9d", minutes(25)));
+    let first = passes.issue(&g).await.unwrap();
+    let left = first.until - tokio::time::Instant::now();
+    assert!(
+        left <= Duration::from_secs(1),
+        "31 s less 30, from before the exchange: {left:?}"
+    );
+    let bearer = Bearer::pass(first, passes.clone(), g.clone());
+    bearer.token().await.unwrap();
+    assert_eq!(
+        govern.lock().unwrap().exchanges(),
+        1,
+        "before its deadline: sent as it is"
+    );
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    bearer.token().await.unwrap();
+    assert_eq!(govern.lock().unwrap().exchanges(), 2, "past it: renewed");
+    let renewed_for = govern.lock().unwrap().seen[1].assertion_claims["ekka_gate_token_id"].clone();
+    assert_eq!(renewed_for, g.token_id.as_str(), "for the same Gate Token");
+
+    // A Gate Token that ends 31 s from now: a pass for it is good for under
+    // 1 s; past that, no new one can be sent, so the bearer gives nothing.
+    govern.lock().unwrap().expires_in = Some(300);
+    let ending = std::sync::Arc::new(gate(
+        "9a1e0f3c-cccc-4b2a-8c3d-4e5f6a7b8c9d",
+        chrono::Duration::milliseconds(31_200),
+    ));
+    let p = passes.issue(&ending).await.unwrap();
+    let bearer = Bearer::pass(p, passes.clone(), ending);
+    bearer.token().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    let before = govern.lock().unwrap().exchanges();
+    assert_eq!(
+        bearer.token().await.unwrap_err(),
+        crate::gateway::GatewayError::NoPass
+    );
+    assert_eq!(
+        govern.lock().unwrap().exchanges(),
+        before,
+        "nothing asked, nothing sent"
+    );
 }
