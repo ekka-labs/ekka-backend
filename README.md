@@ -262,6 +262,23 @@ both bases pinned by digest in the `Dockerfile`. It has no shell. It builds for
 `linux/amd64` and `linux/arm64`, each on a machine of that processor type; the
 `Dockerfile` refuses any other.
 
+On an Apple silicon Mac (`aarch64-apple-darwin`) the adapter builds and runs
+natively, and the same tests pass. The release archive is built, packed and
+checked by one script, which refuses any other machine:
+
+```bash
+cargo test --workspace
+bash ci/macos-archive.sh dist
+```
+
+One conformance test runs a client as another user (`nobody`) through
+`sudo -n`, to show that the adapter closes that user's connection unanswered.
+A plain run skips it; CI runs it on macOS, where `sudo` needs no password:
+
+```bash
+cargo test -p ekka-backend --test conformance -- --ignored
+```
+
 ## Release
 
 A version tag `vX.Y.Z` that equals `Cargo.toml`'s version runs
@@ -281,6 +298,22 @@ type from it. To list the platform images in an index:
 ```bash
 docker buildx imagetools inspect ghcr.io/ekka-labs/ekka-backend@sha256:<index digest>
 ```
+
+The adapter for Apple silicon Macs is an archive,
+`ekka-backend-aarch64-apple-darwin.tar.gz`: the `ekka-backend` binary with
+`LICENSE`, `NOTICE` and `THIRD-PARTY-NOTICES.md`. The same run builds it
+natively on an Apple silicon runner with `ci/macos-archive.sh`, the script CI
+runs on every pull request. Once the images are published, the run signs the
+archive keyless with the same identity and verifies it. Only then does it
+attach the archive, its cosign bundle
+(`ekka-backend-aarch64-apple-darwin.tar.gz.cosign.bundle`) and
+`ekka-backend-checksums-sha256.txt` to the GitHub release for the tag. A
+version with no GitHub release has no Mac archive.
+
+The Mac binary carries the linker's ad-hoc code signature only. It is not
+signed with an Apple Developer ID and not notarized, so macOS refuses a copy
+that a browser downloaded and quarantined. `gh release download` and `curl`
+add no quarantine.
 
 ## How to verify a release
 
@@ -317,6 +350,35 @@ moved, a digest cannot. Before you run an image, check all three:
 
 These are the same checks the release workflow runs on the image it has just
 pushed.
+
+For the Mac archive, check all three before you run it:
+
+1. **It is the archive you pinned.** Its SHA-256 equals the one you pinned,
+   which the release's `ekka-backend-checksums-sha256.txt` names:
+
+   ```bash
+   shasum -a 256 ekka-backend-aarch64-apple-darwin.tar.gz
+   ```
+
+2. **It was signed by this repository's release workflow, for a version tag.**
+
+   ```bash
+   cosign verify-blob \
+     --bundle ekka-backend-aarch64-apple-darwin.tar.gz.cosign.bundle \
+     --certificate-identity-regexp '^https://github\.com/ekka-labs/ekka-backend/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$' \
+     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+     ekka-backend-aarch64-apple-darwin.tar.gz
+   ```
+
+3. **It is the version you expect.**
+
+   ```bash
+   tar -xzf ekka-backend-aarch64-apple-darwin.tar.gz ekka-backend
+   ./ekka-backend --version
+   # ekka-backend X.Y.Z (contract ekka.backend.v1)
+   ```
+
+The release workflow runs the second check on the archive it has just signed.
 
 ## License
 

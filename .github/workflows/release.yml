@@ -24,6 +24,22 @@ name: release
 #     --certificate-identity-regexp '^https://github\.com/ekka-labs/ekka-backend/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$' \
 #     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
 #     ghcr.io/ekka-labs/ekka-backend@sha256:<digest>
+#
+# The adapter for Apple silicon Macs (aarch64-apple-darwin) is an archive, not
+# an image. It is built natively on an Apple silicon runner by
+# ci/macos-archive.sh, the script CI runs on every pull request, with its
+# SHA-256 in ekka-backend-checksums-sha256.txt. Once the images are published,
+# one job signs the archive keyless with the same identity (a cosign bundle
+# beside it) and verifies it; it cannot write to the repository. Then a last
+# job, the only one that can, attaches the archive, its bundle and the
+# checksum file to the GitHub release for the tag. If the Mac jobs stop, the
+# images are already published and there is no GitHub release; re-run the
+# failed jobs. Verify the archive with:
+#   cosign verify-blob \
+#     --bundle ekka-backend-aarch64-apple-darwin.tar.gz.cosign.bundle \
+#     --certificate-identity-regexp '^https://github\.com/ekka-labs/ekka-backend/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$' \
+#     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+#     ekka-backend-aarch64-apple-darwin.tar.gz
 
 on:
   push:
@@ -224,3 +240,124 @@ jobs:
             echo "  tag: $REPO:$TAG"
             echo "  linux/amd64: $AMD64"
             echo "  linux/arm64: $ARM64"; } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  build-macos:
+    # The adapter for Apple silicon Macs: built natively on an Apple silicon
+    # runner and packed by the script CI runs on every pull request. No cache:
+    # a release builds from the tag alone. It runs on macos-26, the
+    # same pinned image as the CI macos job, so a release builds on what CI
+    # checked.
+    runs-on: macos-26
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+
+      - name: The tag is the version Cargo.toml declares
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="$(awk -F'"' '/^version *=/ {print $2; exit}' Cargo.toml)"
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::tag $TAG is not vX.Y.Z"; exit 1; }
+          [[ "$TAG" == "v$version" ]] || { echo "::error::tag $TAG but Cargo.toml says $version"; exit 1; }
+
+      # rust-toolchain.toml pins the toolchain; rustup on the runner installs it.
+      - run: rustup show active-toolchain
+
+      - name: Build, pack and check the archive
+        # Stops unless the build is an arm64 Mac executable that answers
+        # --version with this version, and the archive holds it and the
+        # license files and nothing else.
+        run: bash ci/macos-archive.sh out
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: macos-arm64
+          path: out/
+          if-no-files-found: error
+          retention-days: 1
+
+  sign-macos:
+    # After the images are published: sign the archive keyless with the
+    # identity the images carry, and verify it with the identity an installer
+    # pins. This job can sign but cannot write to the repository.
+    needs: [build-macos, publish]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      # Keyless signing: a short-lived OIDC token naming THIS workflow run.
+      id-token: write
+    steps:
+      - uses: sigstore/cosign-installer@d58896d6a1865668819e1d91763c7751a165e159  # v3.9.2
+        with:
+          cosign-release: 'v2.4.1'
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: macos-arm64
+          path: in
+
+      - name: Sign the archive keyless and verify it
+        env:
+          ARCHIVE: ekka-backend-aarch64-apple-darwin.tar.gz
+          IDENTITY: ^https://github\.com/${{ github.repository }}/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$
+          ISSUER: https://token.actions.githubusercontent.com
+        run: |
+          set -euo pipefail
+          cd in
+          # The archive is the one the build job checked.
+          sha256sum -c ekka-backend-checksums-sha256.txt
+          cosign sign-blob --yes --bundle "$ARCHIVE.cosign.bundle" "$ARCHIVE"
+          cosign verify-blob --bundle "$ARCHIVE.cosign.bundle" \
+            --certificate-identity-regexp "$IDENTITY" --certificate-oidc-issuer "$ISSUER" "$ARCHIVE"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: macos-arm64-signed
+          path: in/
+          if-no-files-found: error
+          retention-days: 1
+
+  release-macos:
+    # Last: the GitHub release for the tag, with the signed archive, its bundle
+    # and the checksum file. The only job that can write to the repository; it
+    # runs GitHub's own download action and the gh CLI, nothing else.
+    needs: sign-macos
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: macos-arm64-signed
+          path: in
+
+      - name: Create the GitHub release with the Mac archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          ARCHIVE: ekka-backend-aarch64-apple-darwin.tar.gz
+          SUMS: ekka-backend-checksums-sha256.txt
+        run: |
+          set -euo pipefail
+          cd in
+          sha256sum -c "$SUMS"
+          [[ -s "$ARCHIVE.cosign.bundle" ]] || { echo "::error::no signature bundle for $ARCHIVE"; exit 1; }
+          archive_sha="$(sha256sum < "$ARCHIVE" | cut -c1-64)"
+          binary_sha="$(tar -xzOf "$ARCHIVE" ekka-backend | sha256sum | cut -c1-64)"
+          printf '%s\n' \
+            "ekka-backend ${TAG#v}." \
+            "" \
+            "Linux (linux/amd64 and linux/arm64): the image $IMAGE:$TAG. Pin its index digest, not the tag; docker buildx imagetools inspect $IMAGE:$TAG shows it." \
+            "" \
+            "Apple silicon Macs (aarch64-apple-darwin): $ARCHIVE, SHA-256 $archive_sha. The ekka-backend binary in it has SHA-256 $binary_sha. $ARCHIVE.cosign.bundle is its keyless signature from this repository's release workflow." \
+            "" \
+            "The README's \"How to verify a release\" shows how to check both." > ../notes.md
+          gh release create "$TAG" --repo "$REPO" --verify-tag --title "$TAG" --notes-file ../notes.md \
+            "$ARCHIVE" "$ARCHIVE.cosign.bundle" "$SUMS"
+          { echo "GitHub release $TAG: $ARCHIVE"
+            echo "  archive sha256: $archive_sha"
+            echo "  ekka-backend sha256: $binary_sha"; } | tee -a "$GITHUB_STEP_SUMMARY"
