@@ -853,6 +853,100 @@ async fn a_call_without_a_valid_authorization_reaches_nothing() {
     h.assert_no_secret_shown();
 }
 
+/// A process of another user is closed unanswered by the adapter's own peer
+/// check, on the real binary and its real socket. The test opens the socket
+/// and the folders above it to every user, so nothing but the peer check
+/// stands in the way. The same read, with the same valid gate token, goes
+/// first from `nobody` and then from this user: `nobody` gets no answer and
+/// the adapter logs the uid it refused; this user is answered, and not as a
+/// replay, so the adapter never read the request `nobody` sent.
+///
+/// It runs a client as `nobody` through `sudo -n`, so a plain run skips it.
+/// CI runs it on macOS, whose runner has sudo without a password:
+/// `cargo test -p ekka-backend --test conformance -- --ignored --exact another_users_process_is_closed_unanswered`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs a client as another user through sudo without a password"]
+async fn another_users_process_is_closed_unanswered() {
+    let sudo = Command::new("sudo")
+        .args(["-n", "-u", "nobody", "true"])
+        .output()
+        .unwrap();
+    assert!(
+        sudo.status.success(),
+        "this test runs a client as `nobody` through `sudo -n`, which this machine refuses: {}",
+        String::from_utf8_lossy(&sudo.stderr)
+    );
+    let id = Command::new("id").args(["-u", "nobody"]).output().unwrap();
+    let nobody: u32 = String::from_utf8(id.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let me = rustix::process::geteuid().as_raw();
+    assert_ne!(nobody, me, "the test must run as a user other than nobody");
+
+    let mut h = Harness::start().await;
+    h.create_desk().await;
+    // Only the peer check is left: anyone may pass through the folders and
+    // connect to the socket.
+    set_mode(h.dir.path(), 0o711);
+    set_mode(h.socket.parent().unwrap(), 0o711);
+    set_mode(&h.socket, 0o777);
+
+    let c = h.call("GET", &format!("/v1/desks/{DESK}"), None, Grant::read());
+    let token = gate_token(&c.grant, &c.body);
+    let curl = |as_nobody: bool| {
+        let mut cmd = if as_nobody {
+            let mut s = Command::new("sudo");
+            s.args(["-n", "-u", "nobody", "curl"]);
+            s
+        } else {
+            Command::new("curl")
+        };
+        cmd.args(["-sS", "-i", "--max-time", "20", "--unix-socket"])
+            .arg(&h.socket)
+            .args(["-H", &format!("x-ekka-gate-token: {token}")])
+            .args(["-H", &format!("authorization: Bearer {}", c.credential)])
+            .args(["-H", &format!("x-ekka-operation-id: {}", c.operation_id)])
+            .args(["-H", "x-ekka-backend-contract: ekka.backend.v1"])
+            .arg(format!("http://localhost/v1/desks/{DESK}"));
+        cmd.output().unwrap()
+    };
+    let refused = format!("\"peer_uid\":{nobody}");
+    assert!(!h.logs().contains(&refused), "{}", h.logs());
+
+    let theirs = curl(true);
+    assert!(
+        theirs.stdout.is_empty() && !theirs.status.success(),
+        "nobody was answered: {} {}",
+        String::from_utf8_lossy(&theirs.stdout),
+        String::from_utf8_lossy(&theirs.stderr)
+    );
+    assert!(
+        eventually(Duration::from_secs(5), || h.logs().lines().any(|l| {
+            l.contains("peer is not this process's user") && l.contains(&refused)
+        }))
+        .await,
+        "the adapter did not log refusing uid {nobody}; curl said {}\n{}",
+        String::from_utf8_lossy(&theirs.stderr),
+        h.logs()
+    );
+
+    let mine = curl(false);
+    let text = String::from_utf8(mine.stdout).unwrap();
+    assert!(mine.status.success(), "{text}");
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200"), "{text}");
+    h.bodies.push(body.to_string());
+    let r = Reply {
+        status: 200,
+        body: serde_json::from_str(body).unwrap(),
+    };
+    r.assert_ready();
+    assert_eq!(r.body["backend_id"], FIRST_ID);
+    h.assert_no_secret_shown();
+}
+
 // ---------------------------------------------------------------------------
 // create
 // ---------------------------------------------------------------------------
