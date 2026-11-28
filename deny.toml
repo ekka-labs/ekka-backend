@@ -10,6 +10,10 @@ all-features = true
 [advisories]
 yanked  = "deny"
 db-urls = ["https://github.com/rustsec/advisory-db"]
+# Each advisory accepted on purpose, by its exact id, with the reason.
+ignore = [
+  { id = "RUSTSEC-2026-0543", reason = "unmaintained, no known vulnerability; replacement tracked privately" },
+]
 
 [licenses]
 allow = [
