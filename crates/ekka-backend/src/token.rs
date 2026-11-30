@@ -2,8 +2,9 @@
 //!
 //! A call is refused, before anything reaches the desk backend, unless:
 //! - it names the backend protocol this adapter speaks, in its own header;
-//! - it carries the backend credential (`Authorization: Bearer`), which is
-//!   never logged or kept;
+//! - under `client_credentials.v1`, it carries the backend credential
+//!   (`Authorization: Bearer`), which is never logged or kept; under
+//!   `ekka_desk_pass.v1` that header is neither required nor read;
 //! - its `X-EKKA-Operation-Id` is `<run uuid>/<step>/<task uuid>`;
 //! - its `X-EKKA-Gate-Token` is a Govern-signed gate token: Ed25519 over the
 //!   CARRIED canonical bytes (never re-serialized), by the key whose
@@ -153,6 +154,8 @@ pub struct SignedToken {
     op: String,
     body_sha256: Option<String>,
     grant: Option<Value>,
+    /// The envelope JSON exactly as carried (see [`GateToken`]).
+    envelope: String,
 }
 
 /// What a call presents.
@@ -191,24 +194,82 @@ impl Replay {
     }
 }
 
-/// The backend credential a call carried (`Authorization: Bearer`), held for
-/// that call only: the driver signs in with it.
-/// Zeroed when dropped; its Debug never shows it; it is not `Serialize`, so
-/// it cannot be written into the durable record or a log line.
+/// What a call can sign in to the gateway with, held for that call only:
+/// the backend credential it carried (`Authorization: Bearer`) under
+/// `client_credentials.v1`, and its own Gate Token, which an EKKA desk pass
+/// is exchanged for under `ekka_desk_pass.v1`. The driver signs in with the
+/// one its mode takes, never the other.
+/// The bearer is zeroed when dropped; Debug never shows either; it is not
+/// `Serialize`, so it cannot be written into the durable record or a log line.
 #[derive(Clone)]
-pub struct Credential(zeroize::Zeroizing<String>);
+pub struct Credential {
+    bearer: Option<zeroize::Zeroizing<String>>,
+    gate: Arc<GateToken>,
+}
 
 impl Credential {
-    /// The value, for the one place that sends it: the sign-in request.
+    /// The bearer value, for the one place that sends it: the sign-in
+    /// request. `None` under `ekka_desk_pass.v1`, which neither requires nor
+    /// reads it.
     #[must_use]
-    pub fn expose(&self) -> &str {
-        &self.0
+    pub fn bearer(&self) -> Option<&str> {
+        self.bearer.as_deref().map(String::as_str)
+    }
+
+    /// The call's own Gate Token, verified when the call was.
+    #[must_use]
+    pub fn gate_token(&self) -> &GateToken {
+        &self.gate
+    }
+
+    /// The same, shared: a pass renewed later in the call is exchanged for it.
+    #[must_use]
+    pub fn gate_token_shared(&self) -> Arc<GateToken> {
+        self.gate.clone()
     }
 }
 
 impl std::fmt::Debug for Credential {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Credential(withheld)")
+    }
+}
+
+/// A call's Gate Token as it arrived, verified: what Govern exchanges for an
+/// EKKA desk pass. The envelope is the `SIGNED_GATE_TOKEN` JSON the
+/// `X-EKKA-Gate-Token` header carried, base64-decoded and otherwise byte for
+/// byte, never re-serialized. An authorization pinned to one operation, not
+/// a credential; still never logged, only its id.
+pub struct GateToken {
+    pub token_id: String,
+    envelope: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+impl GateToken {
+    /// The envelope, for the one place that sends it: the pass exchange.
+    #[must_use]
+    pub fn envelope(&self) -> &str {
+        &self.envelope
+    }
+
+    /// A Gate Token for tests of what comes after verification.
+    #[cfg(test)]
+    #[must_use]
+    pub fn for_tests(token_id: &str, envelope: &str, expires_at: DateTime<Utc>) -> Self {
+        Self {
+            token_id: token_id.into(),
+            envelope: envelope.into(),
+            expires_at,
+        }
+    }
+}
+
+impl std::fmt::Debug for GateToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GateToken")
+            .field("token_id", &self.token_id)
+            .finish_non_exhaustive()
     }
 }
 
@@ -256,10 +317,15 @@ pub struct Verified {
     /// The call's backend credential, for this call only. Read by the
     /// driver.
     pub credential: Credential,
+    /// Provider material for this call only, never included in durable state.
+    pub provider_credentials: Option<crate::provider_credentials::Material>,
     /// The ORIGINAL `X-EKKA-Gate-Token` header as it arrived, for the durable
     /// record, which re-checks it with [`Verifier::verify_stored`].
     /// A signed authorization pinned to this operation, not a credential.
     pub gate_token: String,
+    /// What a start's operation record kept of its grant's CPU and memory limit: what a read-back that has no grant
+    /// (a settle marker's) holds the desk to. `NotGiven` everywhere else.
+    pub recorded_start: RecordedStart,
     expires: DateTime<Utc>,
     replay: Arc<Replay>,
     gate: Arc<Gate>,
@@ -273,6 +339,20 @@ impl std::fmt::Debug for Verified {
             .field("operation_id", &self.operation_id)
             .finish_non_exhaustive()
     }
+}
+
+/// What a start's operation record kept of its grant's CPU and memory limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RecordedStart {
+    /// Not a marker's read-back of a start: the call's own grant decides.
+    #[default]
+    NotGiven,
+    /// A start recorded before records kept its limit: what it was held to cannot be told.
+    Unknown,
+    /// Its grant had no limit.
+    Unlimited,
+    /// Its grant's limit.
+    Limited(crate::resources::Ceiling),
 }
 
 /// A NEW operation, admitted: its token is consumed, and only this executes.
@@ -332,8 +412,17 @@ impl Verified {
             operation_id: "o".into(),
             request_id: "00000000-0000-5000-8000-000000000000".into(),
             grant,
-            credential: Credential(zeroize::Zeroizing::new("backend-credential".into())),
+            credential: Credential {
+                bearer: Some(zeroize::Zeroizing::new("backend-credential".into())),
+                gate: Arc::new(GateToken::for_tests(
+                    "t",
+                    "{}",
+                    Utc::now() + Duration::minutes(5),
+                )),
+            },
+            provider_credentials: None,
             gate_token: String::new(),
+            recorded_start: RecordedStart::NotGiven,
             expires: Utc::now() + Duration::minutes(5),
             replay: Arc::new(Replay {
                 now: Arc::new(Utc::now),
@@ -345,6 +434,13 @@ impl Verified {
 }
 
 impl Admitted {
+    /// This read-back, holding a start's desk to what its operation record kept of its limit.
+    #[must_use]
+    pub fn with_recorded_start(mut self, recorded: RecordedStart) -> Self {
+        self.0.recorded_start = recorded;
+        self
+    }
+
     #[must_use]
     pub fn verified(&self) -> &Verified {
         &self.0
@@ -371,7 +467,9 @@ impl Admitted {
                 request_id: request_id.to_string(),
                 grant: None,
                 credential,
+                provider_credentials: None,
                 gate_token: String::new(),
+                recorded_start: RecordedStart::NotGiven,
                 expires: Utc::now(),
                 replay: Arc::new(Replay {
                     now: Arc::new(Utc::now),
@@ -403,7 +501,9 @@ impl Admitted {
                 request_id: request_id.to_string(),
                 grant: r.grant,
                 credential,
+                provider_credentials: None,
                 gate_token: gate_token.to_string(),
+                recorded_start: RecordedStart::NotGiven,
                 expires: Utc::now(),
                 replay: Arc::new(Replay {
                     now: Arc::new(Utc::now),
@@ -433,6 +533,9 @@ pub struct Verifier {
     keys: Vec<(String, VerifyingKey)>,
     now: Clock,
     replay: Arc<Replay>,
+    /// Every call must carry `Authorization: Bearer` (`client_credentials.v1`
+    /// signs in with it); under `ekka_desk_pass.v1` none is read.
+    bearer_required: bool,
 }
 
 fn b64(s: &str) -> Option<Vec<u8>> {
@@ -495,6 +598,10 @@ impl Verifier {
                 seen: Mutex::new(HashMap::new()),
             }),
             now,
+            bearer_required: matches!(
+                config.backend_gateway.signin,
+                crate::config::SignInMode::ClientCredentials {}
+            ),
         })
     }
 
@@ -526,6 +633,8 @@ impl Verifier {
         }
         let raw = b64(header).ok_or(Code::TokenInvalid)?;
         let signed: Signed = serde_json::from_slice(&raw).map_err(|_| Code::TokenInvalid)?;
+        // JSON that parsed is UTF-8; kept byte for byte for the pass exchange.
+        let envelope = String::from_utf8(raw).map_err(|_| Code::TokenInvalid)?;
         if signed.schema != "SIGNED_GATE_TOKEN" || signed.signing_alg != "ed25519" {
             return Err(Code::TokenInvalid);
         }
@@ -583,6 +692,7 @@ impl Verifier {
             op: t.scope.op,
             body_sha256: c.body_sha256,
             grant: c.grant,
+            envelope,
         })
     }
 
@@ -596,17 +706,29 @@ impl Verifier {
         if c.backend_contract != Some(BACKEND_CONTRACT) {
             return Err(Code::RequestInvalid);
         }
-        let bearer = c
-            .authorization
-            .and_then(|a| a.strip_prefix("Bearer "))
-            .filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_graphic()))
-            .ok_or(Code::CredentialMissing)?;
+        // Under ekka_desk_pass.v1 the call's Authorization is not read at
+        // all: nothing it holds is kept, and nothing it holds is sent.
+        let bearer = if self.bearer_required {
+            let b = c
+                .authorization
+                .and_then(|a| a.strip_prefix("Bearer "))
+                .filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_graphic()))
+                .ok_or(Code::CredentialMissing)?;
+            Some(zeroize::Zeroizing::new(b.to_string()))
+        } else {
+            None
+        };
         let op_id = c.operation_id.ok_or(Code::RequestInvalid)?;
         let parts = operation_id_parts(op_id).ok_or(Code::RequestInvalid)?;
         let run = parts.0;
         let header = c.gate_token.ok_or(Code::TokenMissing)?;
         let t = self.verify_signed(header)?;
         bind(&t, c.operation, run, c.body)?;
+        let gate = Arc::new(GateToken {
+            token_id: t.token_id.clone(),
+            envelope: t.envelope,
+            expires_at: t.expires,
+        });
         Ok(Verified {
             token_id: t.token_id,
             run_id: t.run_id,
@@ -618,8 +740,10 @@ impl Verifier {
                 parts,
             ),
             grant: t.grant,
-            credential: Credential(zeroize::Zeroizing::new(bearer.to_string())),
+            credential: Credential { bearer, gate },
+            provider_credentials: None,
             gate_token: header.to_string(),
+            recorded_start: RecordedStart::NotGiven,
             expires: t.expires,
             replay: self.replay.clone(),
             gate: Arc::default(),

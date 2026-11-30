@@ -9,6 +9,8 @@
 //! Its message is never kept, because the contract forwards no backend text,
 //! and never matched, because it is prose.
 
+mod provider_write;
+
 use std::time::Duration;
 
 use openshell_proto::openshell::datamodel::v1::{workspace_selector, Provider, WorkspaceSelector};
@@ -24,6 +26,8 @@ use openshell_proto::openshell::v1::{
     SandboxLogLine, StartSandboxRequest, StopSandboxRequest, UpdateConfigRequest,
 };
 use tonic::metadata::MetadataValue;
+
+use crate::signin::Bearer;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
 
 /// How long a connection may take to open, and a call to answer.
@@ -67,6 +71,9 @@ pub enum GatewayError {
     /// An OK answer that carries nothing where the call promises a value: it
     /// says neither "there" nor "absent".
     Empty,
+    /// NO CALL WAS MADE: the call's desk pass is past its deadline and no
+    /// new one could be had for its Gate Token (`signin::Bearer`).
+    NoPass,
 }
 
 /// The two `google.rpc` messages a status's details carry, decoded by hand
@@ -148,6 +155,7 @@ impl std::fmt::Display for GatewayError {
             Self::Empty => f.write_str("the desk backend answered OK with nothing in it"),
             Self::PayloadMismatch => f.write_str("the desk backend holds another request under this request id (REQUEST_ID_PAYLOAD_MISMATCH)"),
             Self::Incomplete => write!(f, "the list has more than {MAX_PAGES} pages"),
+            Self::NoPass => f.write_str("no call was made: the desk pass ended and none could be had for this operation"),
             Self::Refused { code, reason } => match reason {
                 Some(r) => write!(f, "the desk backend answered {code:?} ({r})"),
                 None => write!(f, "the desk backend answered {code:?}"),
@@ -239,9 +247,12 @@ impl Gateway {
         in_workspace(&self.workspace)
     }
 
-    /// `msg` with `authorization: Bearer <token>`.
-    fn request<T>(msg: T, bearer: &str) -> Result<tonic::Request<T>, GatewayError> {
-        let value = MetadataValue::try_from(format!("Bearer {bearer}"))
+    /// `msg` with `authorization: Bearer <token>`, the token asked of
+    /// `bearer` right now: EVERY call is built here just before it is sent, so
+    /// no call carries a pass past its deadline.
+    async fn request<T>(msg: T, bearer: &Bearer) -> Result<tonic::Request<T>, GatewayError> {
+        let token = bearer.token().await?;
+        let value = MetadataValue::try_from(format!("Bearer {}", token.as_str()))
             .map_err(|_| GatewayError::Unauthenticated)?;
         let mut req = tonic::Request::new(msg);
         req.metadata_mut().insert("authorization", value);
@@ -257,7 +268,7 @@ impl Gateway {
     /// in it is [`GatewayError::Empty`], never absent (only `NOT_FOUND` is).
     pub async fn provider(
         &self,
-        bearer: &str,
+        bearer: &Bearer,
         name: &str,
     ) -> Result<Option<Provider>, GatewayError> {
         let req = Self::request(
@@ -266,7 +277,8 @@ impl Gateway {
                 name: name.to_string(),
             },
             bearer,
-        )?;
+        )
+        .await?;
         match self.grpc.clone().get_provider(req).await {
             Ok(r) => r.into_inner().provider.map(Some).ok_or(GatewayError::Empty),
             Err(s) => match GatewayError::from(s) {
@@ -284,7 +296,7 @@ impl Gateway {
     /// in it is [`GatewayError::Empty`], never absent (only `NOT_FOUND` is).
     pub async fn provider_profile(
         &self,
-        bearer: &str,
+        bearer: &Bearer,
         id: &str,
         workspace: &str,
     ) -> Result<Option<ProviderProfile>, GatewayError> {
@@ -294,7 +306,8 @@ impl Gateway {
                 id: id.to_string(),
             },
             bearer,
-        )?;
+        )
+        .await?;
         match self.grpc.clone().get_provider_profile(req).await {
             Ok(r) => r.into_inner().profile.map(Some).ok_or(GatewayError::Empty),
             Err(s) => match GatewayError::from(s) {
@@ -312,7 +325,7 @@ impl Gateway {
     /// Any refusal, and [`GatewayError::Incomplete`] past [`MAX_PAGES`].
     pub async fn provider_profiles(
         &self,
-        bearer: &str,
+        bearer: &Bearer,
     ) -> Result<Vec<ProviderProfile>, GatewayError> {
         let mut out = Vec::new();
         let mut page_token = String::new();
@@ -324,7 +337,8 @@ impl Gateway {
                     page_token: page_token.clone(),
                 },
                 bearer,
-            )?;
+            )
+            .await?;
             let page = self
                 .grpc
                 .clone()
@@ -347,7 +361,7 @@ impl Gateway {
     /// # Errors
     /// Any refusal on any page, and [`GatewayError::Incomplete`] past
     /// [`MAX_PAGES`].
-    pub async fn providers(&self, bearer: &str) -> Result<Vec<Provider>, GatewayError> {
+    pub async fn providers(&self, bearer: &Bearer) -> Result<Vec<Provider>, GatewayError> {
         let mut out = Vec::new();
         let mut page_token = String::new();
         for _ in 0..MAX_PAGES {
@@ -359,7 +373,8 @@ impl Gateway {
                     label_selector: String::new(),
                 },
                 bearer,
-            )?;
+            )
+            .await?;
             let page = self.grpc.clone().list_providers(req).await?.into_inner();
             out.extend(page.providers);
             if page.next_page_token.is_empty() {
@@ -378,14 +393,19 @@ impl Gateway {
     /// # Errors
     /// Any answer other than found or not found, and an OK answer that
     /// carries no sandbox ([`GatewayError::Empty`]): never taken for absent.
-    pub async fn sandbox(&self, bearer: &str, name: &str) -> Result<Option<Sandbox>, GatewayError> {
+    pub async fn sandbox(
+        &self,
+        bearer: &Bearer,
+        name: &str,
+    ) -> Result<Option<Sandbox>, GatewayError> {
         let req = Self::request(
             GetSandboxRequest {
                 workspace_scope: self.scope(),
                 name: name.to_string(),
             },
             bearer,
-        )?;
+        )
+        .await?;
         match self.grpc.clone().get_sandbox(req).await {
             Ok(r) => r.into_inner().sandbox.map(Some).ok_or(GatewayError::Empty),
             Err(s) => match GatewayError::from(s) {
@@ -401,7 +421,7 @@ impl Gateway {
     /// The gateway's refusal.
     pub async fn policy_status(
         &self,
-        bearer: &str,
+        bearer: &Bearer,
         name: &str,
     ) -> Result<GetSandboxPolicyStatusResponse, GatewayError> {
         self.policy_revision(bearer, name, 0).await
@@ -414,7 +434,7 @@ impl Gateway {
     /// The gateway's refusal.
     pub async fn policy_revision(
         &self,
-        bearer: &str,
+        bearer: &Bearer,
         name: &str,
         version: u32,
     ) -> Result<GetSandboxPolicyStatusResponse, GatewayError> {
@@ -426,7 +446,8 @@ impl Gateway {
                 global: false,
             },
             bearer,
-        )?;
+        )
+        .await?;
         Ok(self
             .grpc
             .clone()
@@ -441,11 +462,11 @@ impl Gateway {
     /// The gateway's refusal.
     pub async fn create(
         &self,
-        bearer: &str,
+        bearer: &Bearer,
         mut msg: CreateSandboxRequest,
     ) -> Result<(), GatewayError> {
         msg.workspace_scope = self.scope();
-        let req = Self::request(msg, bearer)?;
+        let req = Self::request(msg, bearer).await?;
         self.grpc.clone().create_sandbox(req).await?;
         Ok(())
     }
@@ -456,7 +477,7 @@ impl Gateway {
     /// The gateway's refusal.
     pub async fn delete(
         &self,
-        bearer: &str,
+        bearer: &Bearer,
         name: &str,
         request_id: &str,
     ) -> Result<(), GatewayError> {
@@ -468,7 +489,8 @@ impl Gateway {
                 request_id: request_id.to_string(),
             },
             bearer,
-        )?;
+        )
+        .await?;
         self.grpc.clone().delete_sandbox(req).await?;
         Ok(())
     }
@@ -479,7 +501,7 @@ impl Gateway {
     /// The gateway's refusal.
     pub async fn stop_or_start(
         &self,
-        bearer: &str,
+        bearer: &Bearer,
         name: &str,
         request_id: &str,
         start: bool,
@@ -492,7 +514,8 @@ impl Gateway {
                     request_id: request_id.to_string(),
                 },
                 bearer,
-            )?;
+            )
+            .await?;
             self.grpc.clone().start_sandbox(req).await?;
         } else {
             let req = Self::request(
@@ -502,7 +525,8 @@ impl Gateway {
                     request_id: request_id.to_string(),
                 },
                 bearer,
-            )?;
+            )
+            .await?;
             self.grpc.clone().stop_sandbox(req).await?;
         }
         Ok(())
@@ -515,7 +539,7 @@ impl Gateway {
     /// The gateway's refusal.
     pub async fn set_policy(
         &self,
-        bearer: &str,
+        bearer: &Bearer,
         name: &str,
         policy: SandboxPolicy,
         expected_resource_version: u64,
@@ -531,7 +555,8 @@ impl Gateway {
                 ..Default::default()
             },
             bearer,
-        )?;
+        )
+        .await?;
         self.grpc.clone().update_config(req).await?;
         Ok(())
     }
@@ -543,7 +568,7 @@ impl Gateway {
     /// The gateway's refusal.
     pub async fn detach(
         &self,
-        bearer: &str,
+        bearer: &Bearer,
         name: &str,
         provider: &str,
         expected_resource_version: u64,
@@ -558,7 +583,8 @@ impl Gateway {
                 request_id: request_id.to_string(),
             },
             bearer,
-        )?;
+        )
+        .await?;
         self.grpc.clone().detach_sandbox_provider(req).await?;
         Ok(())
     }
@@ -584,7 +610,7 @@ impl Gateway {
     /// The gateway's refusal.
     pub async fn set_approval_mode(
         &self,
-        bearer: &str,
+        bearer: &Bearer,
         name: &str,
         mode: &str,
         request_id: &str,
@@ -601,7 +627,8 @@ impl Gateway {
                 ..Default::default()
             },
             bearer,
-        )?;
+        )
+        .await?;
         self.grpc.clone().update_config(req).await?;
         Ok(())
     }
@@ -613,7 +640,7 @@ impl Gateway {
     /// The gateway's refusal.
     pub async fn approval_mode(
         &self,
-        bearer: &str,
+        bearer: &Bearer,
         name: &str,
     ) -> Result<Option<String>, GatewayError> {
         let req = Self::request(
@@ -622,7 +649,8 @@ impl Gateway {
                 name: name.to_string(),
             },
             bearer,
-        )?;
+        )
+        .await?;
         let config = self
             .grpc
             .clone()
@@ -645,7 +673,7 @@ impl Gateway {
     /// The gateway's refusal.
     pub async fn draft_chunks(
         &self,
-        bearer: &str,
+        bearer: &Bearer,
         name: &str,
         status: &str,
     ) -> Result<Vec<PolicyChunk>, GatewayError> {
@@ -656,7 +684,8 @@ impl Gateway {
                 sandbox: name.to_string(),
             },
             bearer,
-        )?;
+        )
+        .await?;
         Ok(self
             .grpc
             .clone()
@@ -672,7 +701,7 @@ impl Gateway {
     /// The gateway's refusal.
     pub async fn draft_history(
         &self,
-        bearer: &str,
+        bearer: &Bearer,
         name: &str,
     ) -> Result<Vec<DraftHistoryEntry>, GatewayError> {
         let req = Self::request(
@@ -681,7 +710,8 @@ impl Gateway {
                 sandbox: name.to_string(),
             },
             bearer,
-        )?;
+        )
+        .await?;
         Ok(self
             .grpc
             .clone()
@@ -697,7 +727,7 @@ impl Gateway {
     /// The gateway's refusal.
     pub async fn sandbox_logs(
         &self,
-        bearer: &str,
+        bearer: &Bearer,
         name: &str,
         lines: u32,
     ) -> Result<Vec<SandboxLogLine>, GatewayError> {
@@ -709,7 +739,8 @@ impl Gateway {
                 ..Default::default()
             },
             bearer,
-        )?;
+        )
+        .await?;
         Ok(self
             .grpc
             .clone()

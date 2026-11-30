@@ -107,7 +107,8 @@ pub async fn from_gateway(
     if !crate::routes::plain_name(name) {
         return Err("PROVIDER_INPUT_INVALID: name must be a plain provider name".into());
     }
-    let bearer = tokens.bearer(secret).await.map_err(|e| e.to_string())?;
+    let bearer =
+        crate::signin::Bearer::fixed(tokens.bearer(secret).await.map_err(|e| e.to_string())?);
     let (p, profile) = match crate::providers::read(gw, &bearer, name).await {
         Ok(found) => found,
         Err((miss, why)) => {

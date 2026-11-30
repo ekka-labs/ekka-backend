@@ -245,7 +245,13 @@ impl Backend {
 
     /// `auto` was sent but no permit is written: the desk goes back to
     /// `manual` as far as it can, and the change is refused with `code`.
-    async fn auto_undone(&self, a: &Admitted, bearer: &str, name: &str, code: Code) -> Answer {
+    async fn auto_undone(
+        &self,
+        a: &Admitted,
+        bearer: &crate::signin::Bearer,
+        name: &str,
+        code: Code,
+    ) -> Answer {
         if !self.back_to_manual(bearer, name).await {
             tracing::error!(desk = %name, "approvalModeLeftUnknownNoPermit");
         }
@@ -254,7 +260,7 @@ impl Backend {
 
     /// Best effort: send `manual` (with no request id, so it is never taken
     /// for a replay) and read it back.
-    async fn back_to_manual(&self, bearer: &str, name: &str) -> bool {
+    async fn back_to_manual(&self, bearer: &crate::signin::Bearer, name: &str) -> bool {
         if let Err(e) = self
             .gateway
             .set_approval_mode(bearer, name, MANUAL, "")
@@ -319,7 +325,7 @@ impl Backend {
     async fn manual_read_back(
         &self,
         a: &Admitted,
-        bearer: &str,
+        bearer: &crate::signin::Bearer,
         name: &str,
         permit_left: bool,
     ) -> Answer {
@@ -361,7 +367,7 @@ impl Backend {
     pub(super) async fn approval_recover(
         &self,
         a: &Admitted,
-        bearer: &str,
+        bearer: &crate::signin::Bearer,
         desk: &str,
         body: &[u8],
         send: Option<&dyn Notes>,
@@ -501,7 +507,7 @@ impl Backend {
     async fn settle_drafts(
         &self,
         a: &Admitted,
-        bearer: &str,
+        bearer: &crate::signin::Bearer,
         name: &str,
     ) -> Result<(bool, u64), GatewayError> {
         let t = self.evidence;
@@ -533,7 +539,11 @@ impl Backend {
         Ok((settled, started.elapsed().as_secs()))
     }
 
-    async fn snapshot(&self, bearer: &str, name: &str) -> Result<Snapshot, GatewayError> {
+    async fn snapshot(
+        &self,
+        bearer: &crate::signin::Bearer,
+        name: &str,
+    ) -> Result<Snapshot, GatewayError> {
         let mut pending: Vec<String> = self
             .gateway
             .draft_chunks(bearer, name, "pending")
@@ -554,7 +564,7 @@ impl Backend {
     /// the document is over the bound with no log lines at all.
     async fn evidence(
         &self,
-        bearer: &str,
+        bearer: &crate::signin::Bearer,
         name: &str,
         sandbox_id: &str,
         image_digest: &str,

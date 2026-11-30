@@ -14,7 +14,7 @@ use crate::claims::Claims;
 use crate::digest_cmd::policy_digest;
 use crate::enforce::{CreateBody, PolicySetBody};
 use crate::gateway::Gateway;
-use crate::signin::{Issuer, Tokens};
+use crate::signin::{Issuer, SignIn, Tokens};
 use crate::token::{Admitted, Verified};
 
 const IMAGE: &str =
@@ -72,9 +72,19 @@ pub(crate) fn then(n: u64) -> Admitted {
         .unwrap()
 }
 
+/// The `n`th operation under a grant with no CPU and memory limit (no create is allowed under one).
+pub(crate) fn then_unlimited(n: u64) -> Admitted {
+    let mut g = grant();
+    g.as_object_mut().unwrap().remove("resources");
+    Verified::for_tests_as(Some(g), &format!("00000000-0000-5000-8000-{n:012}"))
+        .admit()
+        .unwrap()
+}
+
 pub(crate) fn create_body(extra: Value) -> CreateBody {
     let mut b = json!({ "name": "code-desk", "image": IMAGE, "policy": policy(),
-                        "providers": ["github"], "environment": { "TZ": "UTC" } });
+                        "providers": ["github"], "environment": { "TZ": "UTC" },
+                        "resources": { "cpu_millicores": 2000, "memory_mib": 4096 } });
     if let (Some(o), Some(e)) = (b.as_object_mut(), extra.as_object()) {
         for (k, v) in e {
             o.insert(k.clone(), v.clone());
@@ -105,7 +115,7 @@ pub(crate) async fn world() -> World {
     let enc = fake_enclave::start(dir.path());
     let b = Backend {
         gateway: Gateway::over_test_channel(ch, "desks"),
-        tokens,
+        signin: SignIn::ClientCredentials(Box::new(tokens)),
         claims: Claims::beside(&dir.path().join("backend.sock"), uid()),
         // No record: a driver test concludes with nothing to write first.
         records: super::Records::Unrecorded,
@@ -447,6 +457,104 @@ async fn a_stop_then_a_start_read_the_desk_back_each_time() {
         .all(|p| p["read_back"]["sandbox_id"] == FIRST_ID));
 }
 
+/// Under a grant with a CPU and memory limit, a desk is started only while it
+/// holds a limit inside that grant: one that lost its limit, or holds a larger
+/// one, is refused CONSTRAINT_RESOURCES before anything is sent. Only under a
+/// grant with no limit does a desk made before limits were required start as
+/// it always did, its answer with no `resources`. A desk that holds a limit
+/// this contract cannot state is never started ready: what it is held to
+/// cannot be told.
+#[tokio::test]
+async fn a_desk_with_no_limit_starts_as_before_and_an_unreadable_one_never_does() {
+    let held = |w: &World, r: Option<prost_types::Struct>| {
+        w.gw.lock()
+            .unwrap()
+            .sandboxes
+            .get_mut("code-desk")
+            .unwrap()
+            .spec
+            .as_mut()
+            .unwrap()
+            .template
+            .as_mut()
+            .unwrap()
+            .resources = r;
+    };
+    let w = world().await;
+    w.b.create(&admitted(), &create_body(json!({})), &crate::driver::Noted)
+        .await;
+    held(&w, None);
+    let stopped =
+        w.b.stop_or_start(&then(1), "code-desk", false, &crate::driver::Noted)
+            .await;
+    assert_eq!(stopped.outcome, AnswerOutcome::Ready, "{stopped:?}");
+    let starts = |w: &World| {
+        w.gw.lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|c| c.contains("Start"))
+            .count()
+    };
+    let before = starts(&w);
+    let refused =
+        w.b.stop_or_start(&then(2), "code-desk", true, &crate::driver::Noted)
+            .await;
+    assert_eq!(refused.outcome, AnswerOutcome::Refused, "{refused:?}");
+    assert_eq!(
+        refused.code,
+        Some(Code::ConstraintResources),
+        "a limited grant never starts a desk with none"
+    );
+    assert_eq!(starts(&w), before, "nothing was sent");
+    let larger = crate::resources::Resources {
+        cpu_millicores: 64000,
+        memory_mib: 4096,
+    };
+    held(&w, Some(larger.template()));
+    let refused =
+        w.b.stop_or_start(&then(3), "code-desk", true, &crate::driver::Noted)
+            .await;
+    assert_eq!(
+        refused.code,
+        Some(Code::ConstraintResources),
+        "a larger limit than the grant's: {refused:?}"
+    );
+    assert_eq!(starts(&w), before, "nothing was sent");
+    held(&w, None);
+    let started =
+        w.b.stop_or_start(&then_unlimited(4), "code-desk", true, &crate::driver::Noted)
+            .await;
+    assert_eq!(started.outcome, AnswerOutcome::Ready, "{started:?}");
+    assert_eq!(started.desk.resources, None);
+
+    let w = world().await;
+    w.b.create(&admitted(), &create_body(json!({})), &crate::driver::Noted)
+        .await;
+    let mut odd = crate::resources::Resources {
+        cpu_millicores: 2000,
+        memory_mib: 4096,
+    }
+    .template();
+    odd.fields.insert(
+        "requests".into(),
+        prost_types::Value {
+            kind: Some(prost_types::value::Kind::StringValue("x".into())),
+        },
+    );
+    held(&w, Some(odd));
+    w.b.stop_or_start(&then(1), "code-desk", false, &crate::driver::Noted)
+        .await;
+    let refused =
+        w.b.stop_or_start(&then(2), "code-desk", true, &crate::driver::Noted)
+            .await;
+    assert_eq!(refused.code, Some(Code::ConstraintResources), "{refused:?}");
+    let started =
+        w.b.stop_or_start(&then_unlimited(3), "code-desk", true, &crate::driver::Noted)
+            .await;
+    assert_eq!(started.outcome, AnswerOutcome::Unknown, "{started:?}");
+}
+
 fn policy_body(policy: Value, version: &str) -> PolicySetBody {
     serde_json::from_value(json!({ "policy": policy, "expected_resource_version": version }))
         .unwrap()
@@ -601,4 +709,24 @@ fn methods_params(w: &World, method: &str) -> Vec<Value> {
         .filter(|(m, _)| m == method)
         .map(|(_, p)| p)
         .collect()
+}
+
+/// A start under a limited grant for a desk the desk backend does not have is refused DESK_NOT_FOUND, its claim
+/// released, and nothing is sent.
+#[tokio::test]
+async fn a_limited_start_of_a_desk_that_is_not_there_is_desk_not_found() {
+    let w = world().await;
+    let a =
+        w.b.stop_or_start(&then(1), "no-such-desk", true, &crate::driver::Noted)
+            .await;
+    assert_eq!(a.code, Some(Code::DeskNotFound), "{a:?}");
+    assert!(
+        !w.gw
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .any(|c| c.contains("Start")),
+        "nothing was sent"
+    );
 }

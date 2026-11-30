@@ -5,7 +5,9 @@
 //! A change runs in one order, and every step that refuses says so by the
 //! contract's code:
 //!
-//! 1. its gateway token, minted from the call's own credential (`signin`);
+//! 1. its gateway token, from the call's own credential (`signin`) or, under
+//!    `ekka_desk_pass.v1`, a pass Govern issues for the call's own Gate Token
+//!    (`desk_pass`); nothing else happens without one;
 //! 2. its claim on the desk at the Enclave (`claims`); a busy desk is
 //!    `DESK_BUSY`, and the claim names the desk's required providers;
 //! 3. what must hold before the call (the creation policy a policy change is
@@ -25,6 +27,8 @@
 //! change that completed but whose desk does not match answers `unknown`.
 //! Reads (`status`, `policy_get`, `discovery_evidence`) take no claim.
 
+pub(crate) mod provider_connect;
+
 use openshell_proto::openshell::sandbox::v1::SandboxPolicy;
 use openshell_proto::openshell::v1::{
     CreateSandboxRequest, Sandbox, SandboxPhase, SandboxSpec, SandboxTemplate,
@@ -33,11 +37,12 @@ use serde_json::Value;
 
 use crate::answer::{Answer, Code, DeskFacts};
 use crate::claims::{ClaimError, Claims, Outcome, ReadBack};
+use crate::desk_pass::PassError;
 use crate::enforce;
 use crate::gateway::{Gateway, GatewayError};
 use crate::normalize::{message, message_digest, message_json, POLICY};
 use crate::providers;
-use crate::signin::{SignInError, Tokens};
+use crate::signin::{Bearer, SignIn, SignInError};
 use crate::store::PendingRelease;
 use crate::token::Admitted;
 
@@ -76,7 +81,8 @@ pub fn settle_window(deadline: std::time::Duration) -> std::time::Duration {
 /// The backend the driver reaches.
 pub struct Backend {
     pub gateway: Gateway,
-    pub tokens: Tokens,
+    /// The one sign-in mode the config names.
+    pub signin: SignIn,
     pub claims: Claims,
     /// The operation records: a change's answer is written here BEFORE its
     /// claim is released ([`Backend::conclude`]).
@@ -162,38 +168,75 @@ impl Notes for Noted {
     }
 }
 
+/// What a start holds its desk to.
+enum StartRule {
+    /// A grant with no CPU and memory limit: a desk made before limits starts as it always did.
+    NoLimit,
+    /// Its grant's limit: the desk must hold a limit inside it.
+    Within(crate::resources::Ceiling),
+    /// A start recorded before records kept its limit: what it was held to cannot be told, so never `ready`.
+    Unknown,
+}
+
 impl Backend {
-    /// The gateway token for this call's credential.
-    async fn bearer(&self, a: &Admitted) -> Result<zeroize::Zeroizing<String>, Answer> {
-        self.tokens
-            .bearer(a.verified().credential.expose())
-            .await
-            .map_err(|e| match e {
-                SignInError::Rejected => refused(Code::BackendRefused),
-                SignInError::Unreachable(_) | SignInError::Mismatch(_) => {
-                    refused(Code::BackendUnavailable)
+    /// The gateway token for this call, by the configured mode only: from the
+    /// call's credential, or a pass for the call's own Gate Token. `a` is
+    /// admitted, so no pass is ever asked for a call that was not. A read-back
+    /// or a recovery runs inside the CURRENT call and carries its credential
+    /// and Gate Token (`recover.rs`).
+    pub(crate) async fn bearer(&self, a: &Admitted) -> Result<Bearer, Answer> {
+        let credential = &a.verified().credential;
+        match &self.signin {
+            SignIn::ClientCredentials(tokens) => {
+                // Verification required it in this mode; refused if absent.
+                let Some(secret) = credential.bearer() else {
+                    return Err(refused(Code::CredentialMissing));
+                };
+                tokens
+                    .bearer(secret)
+                    .await
+                    .map(Bearer::fixed)
+                    .map_err(|e| match e {
+                        SignInError::Rejected => refused(Code::BackendRefused),
+                        SignInError::Unreachable(_) | SignInError::Mismatch(_) => {
+                            refused(Code::BackendUnavailable)
+                        }
+                    })
+            }
+            // The pass carries its deadline, and the Bearer renews it for this
+            // same Gate Token before any gateway call past it.
+            SignIn::DeskPass(passes) => {
+                let gate = credential.gate_token_shared();
+                match passes.issue(&gate).await {
+                    Ok(p) => Ok(Bearer::pass(p, passes.clone(), gate)),
+                    Err(PassError::Refused { .. }) => Err(refused(Code::BackendRefused)),
+                    Err(PassError::Unavailable(_)) => Err(refused(Code::BackendUnavailable)),
                 }
-            })
+            }
+        }
     }
 
     /// What a gateway refusal of a READ answers.
     fn read_failed(&self, e: &GatewayError) -> Answer {
+        refused(self.read_refusal(e))
+    }
+
+    /// What a failed read answers; a sign-in the desk backend rejected is dropped, never used again.
+    fn read_refusal(&self, e: &GatewayError) -> Code {
         if *e == GatewayError::Unauthenticated {
-            self.tokens.rejected();
+            self.signin.rejected();
         }
         match e {
-            GatewayError::NotFound => refused(Code::DeskNotFound),
-            GatewayError::Unauthenticated | GatewayError::PermissionDenied => {
-                refused(Code::BackendRefused)
-            }
-            _ => refused(Code::BackendUnavailable),
+            GatewayError::NotFound => Code::DeskNotFound,
+            GatewayError::Unauthenticated | GatewayError::PermissionDenied => Code::BackendRefused,
+            _ => Code::BackendUnavailable,
         }
     }
 
     /// What the desk is now: GetSandbox and its loaded policy revision.
     async fn facts(
         &self,
-        bearer: &str,
+        bearer: &Bearer,
         name: &str,
     ) -> Result<Option<(Sandbox, DeskFacts)>, GatewayError> {
         self.facts_with(bearer, name, false).await
@@ -203,7 +246,7 @@ impl Backend {
     /// so no other answer carries it.
     async fn facts_with(
         &self,
-        bearer: &str,
+        bearer: &Bearer,
         name: &str,
         with_policy: bool,
     ) -> Result<Option<(Sandbox, DeskFacts)>, GatewayError> {
@@ -254,13 +297,16 @@ impl Backend {
                     .map(|s| s.providers.clone())
                     .unwrap_or_default(),
             ),
+            // The backend's record of the limit, when it holds one this
+            // contract states; the kernel's values are the Enclave's to read.
+            resources: crate::resources::Held::of(&sb).limit(),
             ..DeskFacts::default()
         };
         Ok(Some((sb, facts)))
     }
 
     /// The digest of the desk's providers, as the Enclave pins it.
-    async fn providers_digest(&self, bearer: &str, names: &[String]) -> Option<String> {
+    async fn providers_digest(&self, bearer: &Bearer, names: &[String]) -> Option<String> {
         let mut found = Vec::with_capacity(names.len());
         for n in names {
             let (p, f) = providers::read(&self.gateway, bearer, n).await.ok()?;
@@ -277,11 +323,18 @@ impl Backend {
             Err(answer) => return answer,
         };
         match self.facts(&bearer, name).await {
-            Ok(Some((_, mut facts))) => {
+            Ok(Some((sb, mut facts))) => {
                 let names = facts.providers.clone().unwrap_or_default();
                 facts.providers_digest = self.providers_digest(&bearer, &names).await;
                 if facts.policy_digest.is_none() || facts.providers_digest.is_none() {
                     // The desk exists, but what it enforces cannot be told now.
+                    return Answer::unknown();
+                }
+                if crate::resources::Held::of(&sb) == crate::resources::Held::Other {
+                    // A limit this contract cannot state: what the desk is
+                    // held to cannot be told. A desk made before limits were
+                    // required holds none and reads as it always did, with no
+                    // `resources`.
                     return Answer::unknown();
                 }
                 Answer::ready(facts)
@@ -509,7 +562,7 @@ impl Backend {
     ) -> Answer {
         if reissue {
             if matches!(e, GatewayError::Unauthenticated) {
-                self.tokens.rejected();
+                self.signin.rejected();
             }
             tracing::warn!(request_id = %a.verified().request_id, desk, error = ?e, "reissueRefusedDeskKept");
             return Answer::running(&a.verified().request_id);
@@ -536,9 +589,11 @@ impl Backend {
                 ..
             } => Code::VersionConflict,
             GatewayError::Unauthenticated => {
-                self.tokens.rejected();
+                self.signin.rejected();
                 Code::BackendRefused
             }
+            // Not sent: the pass ran out and none could be had. Nothing changed.
+            GatewayError::NoPass => Code::BackendUnavailable,
             _ => Code::BackendRefused,
         };
         self.refuse_claimed(a, desk, code).await
@@ -563,7 +618,7 @@ impl Backend {
     async fn settle<F>(
         &self,
         a: &Admitted,
-        bearer: &str,
+        bearer: &Bearer,
         name: &str,
         done: F,
     ) -> Result<Option<Option<(Sandbox, DeskFacts)>>, GatewayError>
@@ -583,9 +638,13 @@ impl Backend {
             match read {
                 Ok(now) if done(now.as_ref()) => return Ok(Some(now)),
                 Ok(_) => failed = None,
-                Err(e @ (GatewayError::Unauthenticated | GatewayError::PermissionDenied)) => {
-                    return Err(e)
-                }
+                // A refused token, or no pass to send, will not pass by
+                // waiting: the change stays running, left to recovery.
+                Err(
+                    e @ (GatewayError::Unauthenticated
+                    | GatewayError::PermissionDenied
+                    | GatewayError::NoPass),
+                ) => return Err(e),
                 Err(e) => {
                     if failed.is_none() {
                         tracing::info!(desk = %name, error = %e, "settleReadNotYet");
@@ -613,7 +672,7 @@ impl Backend {
         read: Result<Option<Option<(Sandbox, DeskFacts)>>, GatewayError>,
         matches: impl Fn(&Sandbox, &DeskFacts) -> bool,
         providers_moved: bool,
-        bearer: &str,
+        bearer: &Bearer,
         stopped: bool,
     ) -> Answer {
         match read {
@@ -721,6 +780,8 @@ impl Backend {
             spec: Some(SandboxSpec {
                 template: Some(SandboxTemplate {
                     image: body.image.clone(),
+                    // Limits only: NVIDIA OpenShell's Docker driver refuses a request.
+                    resources: body.resources.map(|r| r.template()),
                     ..Default::default()
                 }),
                 policy: Some(policy),
@@ -747,7 +808,7 @@ impl Backend {
     async fn create_send(
         &self,
         a: &Admitted,
-        bearer: &str,
+        bearer: &Bearer,
         body: &enforce::CreateBody,
         policy: Option<SandboxPolicy>,
         send: Option<&dyn Notes>,
@@ -805,6 +866,7 @@ impl Backend {
             image: &body.image,
             policy: &body.policy,
             providers: &body.providers,
+            resources: body.resources,
         };
         self.finish(
             a,
@@ -856,7 +918,7 @@ impl Backend {
     /// change stays running.
     async fn providers_still_approved(
         &self,
-        bearer: &str,
+        bearer: &Bearer,
         names: &[String],
         pins: Option<&std::collections::BTreeMap<String, String>>,
     ) -> Result<bool, GatewayError> {
@@ -914,7 +976,7 @@ impl Backend {
     async fn delete_send(
         &self,
         a: &Admitted,
-        bearer: &str,
+        bearer: &Bearer,
         name: &str,
         id: String,
         send: Option<&dyn Notes>,
@@ -976,10 +1038,29 @@ impl Backend {
             .await
     }
 
+    /// What a start holds its desk to: its grant's CPU and memory limit, or, for a settle marker's read-back (which
+    /// has no grant), what its operation record kept of it.
+    fn start_rule(a: &Admitted) -> StartRule {
+        use crate::token::RecordedStart;
+        if let Ok(g) = enforce::grant(a.verified().grant.as_ref()) {
+            return g.resources.map_or(StartRule::NoLimit, StartRule::Within);
+        }
+        match a.verified().recorded_start {
+            RecordedStart::Limited(c) => StartRule::Within(c),
+            RecordedStart::Unlimited | RecordedStart::NotGiven => StartRule::NoLimit,
+            RecordedStart::Unknown => StartRule::Unknown,
+        }
+    }
+
+    /// The desk holds exactly a limit this contract states, inside `ceiling`.
+    fn held_within(sb: &Sandbox, ceiling: &crate::resources::Ceiling) -> bool {
+        matches!(crate::resources::Held::of(sb), crate::resources::Held::Limit(r) if r.within(ceiling))
+    }
+
     async fn stop_or_start_send(
         &self,
         a: &Admitted,
-        bearer: &str,
+        bearer: &Bearer,
         name: &str,
         start: bool,
         send: Option<&dyn Notes>,
@@ -987,6 +1068,39 @@ impl Backend {
         // `None`: a read-back only (a settle marker said the change stopped),
         // nothing is sent. Otherwise noted durably first: not noted, not sent.
         if let Some(notes) = send {
+            // Under a grant with a CPU and memory limit (a server's, and every grant a create needs), a desk is
+            // started only while it holds a limit inside that grant: read after the claim, so nothing else changes
+            // the desk between this read and the send. A desk that lost its limit, holds a larger one, or is not
+            // there is refused; a re-issue that finds it so stays unresolved, never sent. Only a grant with no
+            // limit starts a desk made before limits.
+            if start {
+                if let StartRule::Within(ceiling) = Self::start_rule(a) {
+                    let held = match self.gateway.sandbox(bearer, name).await {
+                        Ok(Some(sb)) => Self::held_within(&sb, &ceiling),
+                        Ok(None) => {
+                            if notes.reissue() {
+                                return Answer::running(&a.verified().request_id);
+                            }
+                            return self.refuse_claimed(a, name, Code::DeskNotFound).await;
+                        }
+                        Err(e) => {
+                            let code = self.read_refusal(&e);
+                            if notes.reissue() {
+                                return Answer::running(&a.verified().request_id);
+                            }
+                            return self.refuse_claimed(a, name, code).await;
+                        }
+                    };
+                    if !held {
+                        if notes.reissue() {
+                            return Answer::running(&a.verified().request_id);
+                        }
+                        return self
+                            .refuse_claimed(a, name, Code::ConstraintResources)
+                            .await;
+                    }
+                }
+            }
             if !notes.sending() {
                 return self.not_noted(a, name, notes).await;
             }
@@ -1009,11 +1123,30 @@ impl Backend {
                 d.is_some_and(|(sb, _)| phase_is(sb, want))
             })
             .await;
+        // A start never readies a desk whose limit this contract cannot
+        // state. Under a grant with a limit, it readies only a desk that still
+        // holds one inside it; only under a grant with none does a desk made
+        // before limits were required start as it always did.
+        let rule = if start {
+            Self::start_rule(a)
+        } else {
+            StartRule::NoLimit
+        };
         self.finish(
             a,
             name,
             read,
-            |sb, _| phase_is(sb, want),
+            |sb, _| {
+                phase_is(sb, want)
+                    && (!start
+                        || match &rule {
+                            StartRule::Within(c) => Self::held_within(sb, c),
+                            StartRule::NoLimit => {
+                                crate::resources::Held::of(sb) != crate::resources::Held::Other
+                            }
+                            StartRule::Unknown => false,
+                        })
+            },
             false,
             bearer,
             send.is_none(),
@@ -1072,7 +1205,7 @@ impl Backend {
     async fn policy_send(
         &self,
         a: &Admitted,
-        bearer: &str,
+        bearer: &Bearer,
         name: &str,
         policy: SandboxPolicy,
         expected: u64,
@@ -1148,7 +1281,7 @@ impl Backend {
     async fn detach_send(
         &self,
         a: &Admitted,
-        bearer: &str,
+        bearer: &Bearer,
         name: &str,
         provider: &str,
         expected: u64,

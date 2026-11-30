@@ -150,32 +150,10 @@ impl Issuer {
         https_only: bool,
         limit: Duration,
     ) -> Result<Self, String> {
-        // Every request to the issuer (discovery and the token) fails at
-        // `limit`: a sign-in never hangs.
-        let mut builder = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .timeout(limit)
-            .connect_timeout(limit)
-            .https_only(https_only);
-        if let Some(pem) = ca_pem {
-            let certs = reqwest::Certificate::from_pem_bundle(pem)
-                .map_err(|_| "the CA bundle is not PEM".to_string())?;
-            // An empty bundle would quietly leave only the public roots.
-            if certs.is_empty() {
-                return Err("the CA bundle holds no certificate".into());
-            }
-            for cert in certs {
-                builder = builder.add_root_certificate(cert);
-            }
-        }
-        let http = builder
-            .build()
-            .map_err(|_| "the sign-in client could not be built".to_string())?;
         Ok(Self {
             issuer: issuer.to_string(),
             client_id: client_id.to_string(),
-            http,
+            http: http_client(ca_pem, https_only, limit)?,
             token_endpoint: Mutex::new(None),
         })
     }
@@ -307,8 +285,41 @@ impl Issuer {
     }
 }
 
+/// The HTTP client for a sign-in service: no redirect followed, no proxy,
+/// every request failing at `limit` (a sign-in never hangs), trusting the
+/// public roots and `ca_pem`.
+///
+/// # Errors
+/// A CA that is not PEM or holds no certificate.
+pub(crate) fn http_client(
+    ca_pem: Option<&[u8]>,
+    https_only: bool,
+    limit: Duration,
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .timeout(limit)
+        .connect_timeout(limit)
+        .https_only(https_only);
+    if let Some(pem) = ca_pem {
+        let certs = reqwest::Certificate::from_pem_bundle(pem)
+            .map_err(|_| "the CA bundle is not PEM".to_string())?;
+        // An empty bundle would quietly leave only the public roots.
+        if certs.is_empty() {
+            return Err("the CA bundle holds no certificate".into());
+        }
+        for cert in certs {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+    builder
+        .build()
+        .map_err(|_| "the sign-in client could not be built".to_string())
+}
+
 /// The body, refused past [`CAP_BYTES`].
-async fn capped(mut response: reqwest::Response) -> Result<Vec<u8>, String> {
+pub(crate) async fn capped(mut response: reqwest::Response) -> Result<Vec<u8>, String> {
     let mut body = Vec::new();
     while let Some(chunk) = response
         .chunk()
@@ -458,6 +469,102 @@ impl Tokens {
             .held
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
+/// How the adapter signs in to the gateway: exactly the mode
+/// `backend_gateway.signin` names, built at start. Only that mode exists in
+/// the running adapter, so a failed sign-in can never fall back to another.
+pub enum SignIn {
+    /// `client_credentials.v1`: the call's client credential, at the
+    /// configured sign-in service.
+    ClientCredentials(Box<Tokens>),
+    /// `ekka_desk_pass.v1`: a pass from Govern for the call's own Gate Token.
+    DeskPass(std::sync::Arc<crate::desk_pass::Passes>),
+}
+
+impl SignIn {
+    /// The gateway refused a token or pass: drop what is kept, so the next
+    /// call signs in anew.
+    pub fn rejected(&self) {
+        match self {
+            Self::ClientCredentials(t) => t.rejected(),
+            Self::DeskPass(p) => p.rejected(),
+        }
+    }
+}
+
+/// What ONE call sends the gateway as `authorization: Bearer`, asked for
+/// before EVERY gateway call (`gateway::Gateway::request`).
+///
+/// Under `client_credentials.v1` it is the token the call signed in with.
+/// Under `ekka_desk_pass.v1` it is a pass with its deadline
+/// (`desk_pass::Pass`): before its deadline it is sent as it is; past it, a
+/// new pass is exchanged for the SAME Gate Token while that has more than 30 s
+/// left, and otherwise nothing is sent (`GatewayError::NoPass`), so a change
+/// already sent is left to recovery. A pass past its deadline is never sent.
+pub struct Bearer {
+    current: tokio::sync::Mutex<(Zeroizing<String>, Option<tokio::time::Instant>)>,
+    renew: Option<(
+        std::sync::Arc<crate::desk_pass::Passes>,
+        std::sync::Arc<crate::token::GateToken>,
+    )>,
+}
+
+impl Bearer {
+    /// A token with no deadline of its own: the client-credentials token.
+    #[must_use]
+    pub fn fixed(token: Zeroizing<String>) -> Self {
+        Self {
+            current: tokio::sync::Mutex::new((token, None)),
+            renew: None,
+        }
+    }
+
+    /// A pass, renewed from `passes` for `gate` once past its deadline.
+    #[must_use]
+    pub fn pass(
+        pass: crate::desk_pass::Pass,
+        passes: std::sync::Arc<crate::desk_pass::Passes>,
+        gate: std::sync::Arc<crate::token::GateToken>,
+    ) -> Self {
+        Self {
+            current: tokio::sync::Mutex::new((pass.token, Some(pass.until))),
+            renew: Some((passes, gate)),
+        }
+    }
+
+    /// The token to send now.
+    ///
+    /// # Errors
+    /// `NoPass`: the pass is past its deadline and none can be had for this
+    /// call's Gate Token. Nothing is sent.
+    pub async fn token(&self) -> Result<Zeroizing<String>, crate::gateway::GatewayError> {
+        let mut current = self.current.lock().await;
+        match current.1 {
+            None => return Ok(current.0.clone()),
+            Some(until) if tokio::time::Instant::now() < until => return Ok(current.0.clone()),
+            Some(_) => {}
+        }
+        let Some((passes, gate)) = &self.renew else {
+            return Err(crate::gateway::GatewayError::NoPass);
+        };
+        match passes.issue(gate).await {
+            Ok(p) => {
+                let token = p.token.clone();
+                *current = (p.token, Some(p.until));
+                Ok(token)
+            }
+            Err(e) => {
+                tracing::warn!(
+                    target: TRACE_TARGET,
+                    token_id = %gate.token_id,
+                    code = e.code(),
+                    "deskPassNotRenewed"
+                );
+                Err(crate::gateway::GatewayError::NoPass)
+            }
+        }
     }
 }
 

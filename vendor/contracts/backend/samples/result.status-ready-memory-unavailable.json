@@ -1,0 +1,29 @@
+{
+  "delivery": "first",
+  "outcome": "ready",
+  "desk_ready": true,
+  "backend_id": "6a1f2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
+  "resource_version": "8",
+  "policy_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "providers": [
+    "github"
+  ],
+  "resources": {
+    "cpu_millicores": 2000,
+    "memory_mib": 4096
+  },
+  "providers_digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+  "memory": {
+    "backend_id": "6a1f2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
+    "runtime_name": "code-desk",
+    "read_at": "2026-11-22T12:34:56.125Z",
+    "unavailable": {
+      "current_bytes": "container_not_matched",
+      "peak_bytes": "container_not_matched",
+      "limit_bytes": "container_not_matched",
+      "pressure": "container_not_matched",
+      "cpu_usage_usec": "container_not_matched",
+      "cpu_max": "container_not_matched"
+    }
+  }
+}

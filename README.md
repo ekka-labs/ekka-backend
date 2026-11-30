@@ -31,41 +31,56 @@ the next call for its desk (see "Recovery" below).
 
 ## What the adapter never holds
 
-Each line is enforced in this repository's code, named in brackets.
+Each line is enforced in this repository's code, named in brackets. The
+adapter signs in to the desk backend in ONE of two ways, named by its
+configuration (`backend_gateway.signin`, see "Signing in" below):
+`client_credentials.v1`, a client secret, or `ekka_desk_pass.v1`, a pass
+Govern issues for each operation.
 
-- **No stored credential.** The configuration holds none. The adapter's
+- **No stored credential.** The configuration holds none. Under
+  `client_credentials.v1`, the adapter's
   credential (the client secret of the Enclave's `desks` connection) stays in
   the customer's Enclave vault. The Enclave's API gate adds it to each call as
   `Authorization: Bearer`, and the adapter holds it for that call only. It is
   zeroed when the call ends, never printed, and cannot be serialized
-  (`token::Credential`; tested in `token_tests.rs`).
-- **No token on disk.** The adapter signs in to NVIDIA OpenShell's gateway
-  with that credential. It keeps ONE desk backend token, in memory only, tied
-  to a digest of the credential it came from. A rotated credential gets a new
-  token, and a token the desk backend refuses is dropped. Neither the token nor the credential is
-  ever logged or put in an error (`signin.rs`).
-- **No signing key.** It holds only Govern's PUBLIC keys: one or two Ed25519
-  keys, each matched to a token by exact `key_id` (`config.rs`, `token.rs`). It
-  can check Govern's signature. It cannot make one.
-- **No provider secret.** It reads provider records only as NVIDIA OpenShell
-  answers them, with every credential value `REDACTED`. Any other value is
-  refused `PROVIDER_CREDENTIAL_NOT_REDACTED`, named by its key, never hashed or
-  shown (`providers.rs`; tested in `providers_tests.rs`). It never creates,
-  changes or deletes a provider record.
+  (`token::Credential`; tested in `token_tests.rs`). Under
+  `ekka_desk_pass.v1` there is no such credential, and a call's
+  `Authorization` header is neither required nor read (`token.rs`).
+- **No token on disk.** Under `client_credentials.v1` the adapter signs in to
+  NVIDIA OpenShell's gateway with that credential. It keeps ONE desk backend
+  token, in memory only, tied to a digest of the credential it came from. A
+  rotated credential gets a new token, and a token the desk backend refuses is
+  dropped (`signin.rs`). Under `ekka_desk_pass.v1` it keeps each pass in
+  memory only, by the id of the Gate Token it was issued for, and uses it again
+  only for that Gate Token (`desk_pass.rs`). No token, pass or credential is
+  ever logged or put in an error.
+- **No key that signs for Govern.** It holds only Govern's PUBLIC keys: one or
+  two Ed25519 keys, each matched to a token by exact `key_id` (`config.rs`,
+  `token.rs`). It can check Govern's signature. It cannot make one. Under
+  `ekka_desk_pass.v1` it also holds ONE private key of its own, read at start
+  from the file the configuration names: it signs only the proof that the
+  caller is this installation's adapter, which Govern checks against the
+  public key registered for the installation (`desk_pass.rs`).
+- **No stored provider secret.** Provider reads must carry only `REDACTED`
+  credential values. A governed `provider_connect` receives fresh credentials
+  in one local request header after signature, grant and body verification.
+  It passes them to the approved provider create or update call, never to an
+  operation record, response or log. The request body carries one-use reference
+  IDs only (`provider_credentials.rs`, `driver/provider_connect.rs`).
 - **Only its own sign-in.** It signs in only as its own client,
-  `ekka-desk-admin`, and the configuration is refused if it names any other
-  (`config.rs`). That client is NOT powerless: its calls (below) need
-  `sandbox:read`, `sandbox:write`, `provider:read` and `config:write`, with the
+  `ekka-desk-admin` under `client_credentials.v1`, and the configuration is
+  refused if it names any other (`config.rs`); under `ekka_desk_pass.v1`, as
+  `adapter/<installation_id>`, and only at Govern's issuer for its own
+  organization. That client is NOT powerless: its calls (below) need
+  `sandbox:read`, `sandbox:write`, `provider:read`, `provider:write` and
+  `config:write`, with the
   administrator role NVIDIA OpenShell's gateway requires for them. It needs
-  exactly those, never `provider:write` or `openshell:all`. It never holds the
+  those scoped permissions, never `openshell:all`. It never holds the
   desk backend's bootstrap administrator or the sign-in service's admin
   password.
-- **No way into a desk.** Its desk backend client has fifteen calls and no
-  more: nine reads (a desk, its policy status, a provider, a provider profile,
-  the profile list, a desk's settings, its draft proposals, their decision
-  history, its log lines) and six changes (create, delete, stop or start, set
-  policy, detach a provider, set the one `proposal_approval_mode` setting). It
-  has no call that runs a command in a desk, opens a shell, approves a
+- **No way into a desk.** Its desk backend client reads desk and provider
+  metadata and performs the approved desk and provider administration calls.
+  It has no call that runs a command in a desk, opens a shell, approves a
   proposal, or moves a file in or out (`gateway.rs`).
 - **One record per change, and nothing else on disk.** Each change is written
   to `<state_dir>/operations/<request id>.json` (mode 0600, in a folder only the
@@ -88,7 +103,7 @@ Each line is enforced in this repository's code, named in brackets.
   `.used` (`recover.rs`). Neither holds a secret.
 - **Every call it makes has a time limit.** The desk backend: 10 s to connect,
   30 s per call (`gateway.rs`). The sign-in service, discovery and token: 10 s
-  (`signin.rs`). The Enclave's claim socket: 10 s (`claims.rs`). None can hang
+  (`signin.rs`). Govern's token endpoint: 10 s (`desk_pass.rs`). The Enclave's claim socket: 10 s (`claims.rs`). None can hang
   a desk call.
 - **Logs name, never carry.** A call is logged by its token id, run id,
   operation id, route, outcome and refusal code (`server.rs`).
@@ -115,10 +130,121 @@ credential: the backend's credential arrives with each call.
 | `organization_id` | a token's `tenant_id` must equal it |
 | `api_gate_instance` | a token's `scope.instance` must equal it |
 | `govern_keys` | 1 or 2 `{key_id, public_key_b64}`; a token's `key_id` must match one exactly |
-| `backend_gateway` | `{url, client_id, workspace, issuer, ca_pem_path?}`: the desk backend this adapter administers, and the sign-in service it gets its desk backend token from |
+| `backend_gateway` | `{url, client_id, workspace, issuer, ca_pem_path?, signin?}`: the desk backend this adapter administers, the sign-in service it gets its desk backend token from, and how it signs in (below) |
 | `deadline_seconds` | default 120; 150 or more is refused |
 | `socket_path` | default `/run/ekka-backend/backend.sock`; its directory must be this user's, mode 0700 |
 | `state_dir` | default `/var/lib/ekka-backend` |
+
+### Signing in: `backend_gateway.signin`
+
+ONE mode, named by the file and never guessed. The running adapter builds
+only that mode, so a failed sign-in never falls back to the other.
+
+| `mode` | Fields | How the adapter signs in |
+|---|---|---|
+| `client_credentials.v1` (also when `signin` is absent) | none | The Enclave's API gate adds the client secret to each call as `Authorization: Bearer`. The adapter exchanges it at `issuer` for a desk backend token. Every configuration written before this field means the same. |
+| `ekka_desk_pass.v1` | `installation_id`, `gateway_id`, `key_path` | No client secret exists. For each ADMITTED operation, the adapter exchanges that operation's own Gate Token at Govern's token endpoint for a short-lived pass, and calls the desk backend with the pass. `issuer` must be Govern's issuer for this organization, `https://<Govern host>/oidc/orgs/<organization_id>`. |
+
+A desk-pass configuration, as a developer Mac's host writes it:
+
+```json
+{
+  "config_version": 1,
+  "organization_id": "7c1e2a3b-4d5e-4f60-8a71-92b3c4d5e6f7",
+  "api_gate_instance": "enclave2f8e7d6cApi",
+  "govern_keys": [{ "key_id": "govern-gate-token-v1", "public_key_b64": "<from Govern's ekka-configuration>" }],
+  "backend_gateway": {
+    "url": "https://127.0.0.1:8080",
+    "client_id": "ekka-desk-admin",
+    "workspace": "desks",
+    "issuer": "https://<Govern host>/oidc/orgs/7c1e2a3b-4d5e-4f60-8a71-92b3c4d5e6f7",
+    "ca_pem_path": "/private/var/db/ekka-dev/<uid>/tls/ca.crt",
+    "signin": {
+      "mode": "ekka_desk_pass.v1",
+      "installation_id": "<the installation's id, lowercase UUID>",
+      "gateway_id": "urn:ekka:desk-gateway:development:<uuid Govern answered at registration>",
+      "key_path": "/private/var/db/ekka-dev/<uid>/backend/adapter-key.pem"
+    }
+  },
+  "deadline_seconds": 120,
+  "socket_path": "/private/var/db/ekka-dev/<uid>/run/backend/backend.sock",
+  "state_dir": "/private/var/db/ekka-dev/<uid>/backend"
+}
+```
+
+`client_id` stays `ekka-desk-admin` and is sent nowhere under a desk pass.
+
+**The exchange** (`desk_pass.rs`) is RFC 8693 token exchange, one form
+`POST` to `issuer` + `/token`:
+
+| Field | Value |
+|---|---|
+| `grant_type` | `urn:ietf:params:oauth:grant-type:token-exchange` |
+| `audience` | `gateway_id` |
+| `subject_token` | the `SIGNED_GATE_TOKEN` envelope the `X-EKKA-Gate-Token` header carried, base64-decoded and otherwise byte for byte |
+| `subject_token_type` | `urn:ekka:params:oauth:token-type:gate-token` |
+| `client_assertion_type` | `urn:ietf:params:oauth:client-assertion-type:jwt-bearer` |
+| `client_assertion` | an RFC 7523 JWT, signed ES256 with the key at `key_path` |
+
+The assertion's header is `{"alg": "ES256", "kid": "<RFC 7638 thumbprint of the public key>"}`.
+Its claims are `iss` and `sub` `adapter/<installation_id>`, `aud`
+`issuer` + `/token` (one string), `iat`, `exp` 150 s after `iat` (Govern
+accepts at most 300, so either clock may be 150 s off), a random `jti` for
+every assertion, `ekka_gateway_id` (`gateway_id`) and `ekka_gate_token_id`
+(the Gate Token's `token_id`).
+
+- **Only after admission.** A pass is asked for only by the driver, for a
+  call whose Gate Token was verified and consumed. A call with no Gate Token,
+  or one for another organization or API gate, is refused before that, and
+  asks for no pass.
+- **Refusals.** The HTTP status decides, whatever the body says or however
+  it reads. A 400, 401, 403 or 409 is the call's answer at once,
+  `BACKEND_REFUSED`, and is never retried. A 503 or no answer is asked twice
+  more, each time with a new assertion, then answers `BACKEND_UNAVAILABLE`.
+  Nothing reaches the desk backend, and no desk is claimed, without a pass.
+- **Deadline.** A pass carries its deadline: 30 s before the earlier of its
+  `expires_in`, counted from before its exchange was sent, and the Gate
+  Token's `expires_at`. The deadline is checked before EVERY call to the desk
+  backend. Past it, a new pass is exchanged for the same Gate Token while that
+  has more than 30 s left; otherwise nothing more is sent, and a change
+  already sent answers `running`, its desk held for recovery. A pass past its
+  deadline is never sent, and a pass whose answer states no `expires_in` is
+  never used.
+- **Reuse.** A pass is used again only for the same Gate Token id, before its
+  deadline, so never for another operation.
+- **Recovery.** A read-back or a recovery runs inside the current call, under
+  that call's own Gate Token: a change re-issued by recovery is sent with a
+  pass exchanged for the call that found it, since its own Gate Token has
+  usually expired. Each re-issue is logged (`operationReissued`) with the
+  original operation id and its stored Gate Token id beside the current
+  call's Gate Token id. This is deliberate: what is re-issued is exactly the
+  change its own Gate Token admitted (the same request id and body, which the
+  desk backend admits at most once), and every pass Govern issues to the
+  adapter carries the same role, so the later call's pass lets nothing more
+  than the change already had. Govern records the pass under the later call;
+  the adapter's log joins the two.
+- **Logs.** A refusal is logged by HTTP status and Govern's `code` and
+  `reason`, each only when it is one plain word.
+
+**The key file** (`key_path`, read once at start): an ES256 (P-256) private
+key in unencrypted PKCS#8 PEM (`BEGIN PRIVATE KEY`) that carries its public
+key, as `openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256` and
+rcgen's `KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)` with `serialize_pem()`
+write it. A SEC1 key (`BEGIN EC PRIVATE KEY`) or an encrypted one is refused
+(`KEY_INVALID`). It is opened from `/` one name at a time, each inside the
+folder opened before it, and a symbolic link at ANY step is refused, naming
+where it leads: on macOS `/var` and `/tmp` are links, so the key is named
+under `/private/var`. What was opened must be a regular file owned by the
+user the adapter runs as and closed to group and others: mode 0600 or 0400.
+Otherwise the adapter does not start (`KEY_UNSAFE`, naming the fix).
+
+Its public half is what the desk backend's registration with Govern sends as
+`adapter_public_jwk`: `{"kty": "EC", "crv": "P-256", "x": "<base64url>", "y": "<base64url>"}`.
+`ekka-backend public-key [--config <path>]` prints that JWK and its key id
+(`adapter_kid`, the RFC 7638 thumbprint Govern computes), after the same
+checks `serve` makes, so a host can confirm the adapter accepts the file it
+wrote. `digest provider --from-gateway` signs in with a client secret, so it
+is refused under a desk pass.
 
 ## Digests for a desk grant's limits
 
@@ -168,16 +294,55 @@ backend is called. A refusal names the limit. In NVIDIA OpenShell's proto (pin
 | `policy_baseline.must_equal`: `filesystem` | `SandboxPolicy.filesystem` | byte-equal (canonical JSON) to the baseline: on a change, the desk's creation policy (`CONSTRAINT_POLICY_BASELINE`) |
 | `must_equal`: `process` | `SandboxPolicy.process` | as `filesystem` |
 | `must_equal`: `enforcement` | `SandboxPolicy.landlock`, `NetworkEndpoint.enforcement` | landlock equal to the baseline, and every endpoint `ENFORCE`: an audited or unset endpoint is refused (`CONSTRAINT_POLICY_BASELINE`) |
-| `must_equal`: `user_namespaces`, `driver`, `runtime` | `SandboxTemplate.user_namespaces`, `.driver_config`, `.runtime_class_name` | never set by the adapter, never reachable by a policy change; a resulting desk carrying any of them, or resources, answers `unknown` |
+| `must_equal`: `user_namespaces`, `driver`, `runtime` | `SandboxTemplate.user_namespaces`, `.driver_config`, `.runtime_class_name` | never set by the adapter, never reachable by a policy change; a resulting desk carrying any of them answers `unknown` |
 | programs (every rule's `binaries`) | `NetworkBinary.path` | a change names only programs the baseline named, and leaves no rule without programs (which NVIDIA OpenShell reads as any program) unless the baseline had one (`CONSTRAINT_POLICY_BASELINE`) |
 | (no desks.v1 name: a fixed rule) | `NetworkEndpoint.credential_binding`, `allow_uninspected_credentials`, `provider_credentialed`, `credential_signing`, `signing_service`, `signing_region`, `token_grant_owner`, `*_credential_rewrite` | a policy change never adds, changes or moves an endpoint carrying a provider's credentials: each one is kept exactly as the creation policy has it (same rule, same programs), or dropped. Changing where a provider's credentials reach is a provider change, made at install, never a policy change (`CONSTRAINT_CREDENTIAL_ENDPOINT`) |
 | `providers` | `SandboxSpec.providers` | a create's providers are listed (`CONSTRAINT_PROVIDERS`) |
 | `environment_keys` | `SandboxSpec.environment` | every key is listed (`CONSTRAINT_ENVIRONMENT_KEYS`) |
+| `resources` (`max_cpu_millicores`, `max_memory_mib`) | `SandboxTemplate.resources` `limits.cpu`, `limits.memory` | a create's CPU and memory limit is at most each value; a grant without `resources` allows no create (`CONSTRAINT_RESOURCES`, contracts 0.86.0) |
 | `repo_hosts` | (none) | unused since contracts 0.65.0: a create carries no `repo` (refused `FIELD_NOT_ALLOWED`); repositories reach a desk through a setup plan |
 
 After the backend answers, the desk it reports is compared with the request
-(image, providers, policy digest, no template fields the adapter never sets);
-a difference answers `unknown`.
+(image, providers, policy digest, CPU and memory limit, no template fields the
+adapter never sets); a difference answers `unknown`.
+
+## A desk's CPU and memory limit
+
+Every create carries one (contracts 0.86.0): `cpu_millicores`, thousandths of
+one CPU, and `memory_mib`, mebibytes, both whole numbers. A create with none,
+or with one outside the contract's bounds, is refused `REQUEST_INVALID`; one
+above the grant's `resources`, or under a grant with no `resources`, is refused
+`CONSTRAINT_RESOURCES`. Both before the desk backend is called.
+
+The adapter sends the limit as the template's `resources`, limits only:
+`{"limits": {"cpu": "<cpu_millicores>m", "memory": "<memory_mib>Mi"}}`.
+NVIDIA OpenShell v0.1.9's Docker driver applies those two values as the desk
+container's CPU quota and memory limit, and refuses a request, so none is
+sent. A create answers `ready` only when the desk backend's own record of the
+desk carries exactly that limit and nothing beside it; else `unknown`. Each
+ready answer that reads a desk back carries the limit it read, as `resources`.
+A `start` under a grant with `resources` (every grant a create needs, and so
+every desk server's) reads the desk first: a desk with no limit, or with one
+above the grant's, is refused `CONSTRAINT_RESOURCES` before anything is sent,
+and the start answers `ready` only when the desk still holds a limit inside the
+grant. Only under a grant with no `resources` does a desk made before limits
+were required start as it always did; its `status` answers `ready` with no
+`resources`, and a create an older adapter recorded without a limit settles as
+before. Such a desk gets a limit when it is recreated. A desk that holds a limit
+the contract cannot state is never answered `ready`: its `status` and a `start`
+answer `unknown`, or `CONSTRAINT_RESOURCES` under a grant with `resources`. The limit is read back with exact arithmetic, in any spelling
+NVIDIA OpenShell reads the same way (`2`, `2000m` or `1.5000` CPUs; `4Gi`,
+`1.5Gi`, `4096Mi`, `4194304Ki`, the bytes, or a decimal unit that comes to
+whole MiB). Both values are JSON integers: `2000.0` is refused, in a create
+(`REQUEST_INVALID`) and in a grant (`CONSTRAINTS_INVALID`), never read through
+a float.
+
+That record is what the desk backend was asked to apply, not a reading of the
+kernel. The adapter has no access to the machine's control groups. The Enclave,
+which runs on the same machine, reads the desk's own `memory.max` and
+`cpu.max` and starts no work on a desk whose values differ from it. The limit
+leaves out swap: the desk backend sets none, so on a machine with swap Docker
+lets a desk use as much swap as its memory limit.
 
 ## What each operation does on the desk backend
 
@@ -196,10 +361,12 @@ The release is OWED from the moment the answer is written: the record names it i
 
 | Operation | NVIDIA OpenShell calls | Answer |
 |---|---|---|
-| `create` | CreateSandbox, then GetSandbox, GetSandboxPolicyStatus and each provider again | `backend_id`, `resource_version`, `policy_digest`, `providers`; `ready` only when the LOADED policy is the approved one and each provider's configuration is still the one the grant pins, else `unknown` |
+| `create` | CreateSandbox, then GetSandbox, GetSandboxPolicyStatus and each provider again | `backend_id`, `resource_version`, `policy_digest`, `providers`, `resources`; `ready` only when the LOADED policy is the approved one, each provider's configuration is still the one the grant pins, and the desk holds exactly the CPU and memory limit asked, else `unknown` |
 | `delete` | GetSandbox, DeleteSandbox, then GetSandbox until NOT_FOUND | released with `{deleted: true, sandbox_id}` |
 | `stop`, `start` | StopSandbox or StartSandbox, then reads until the phase shows | the desk's facts |
 | `policy_set` | GetSandbox (the creation policy), UpdateConfig at `expected_resource_version`, then reads until the new revision is loaded | the new `policy_digest` and `resource_version` |
+| `provider_info` | GetProvider and profile reads | provider type, workspace, version, credential names and descriptors, enforcement and configuration digest; no config or credential values |
+| `provider_connect` | CreateProvider or UpdateProvider, then GetProvider | `ready` requires an acknowledged write and matching read-back; a lost acknowledgement is `unknown` |
 | `provider_detach` | DetachSandboxProvider at `expected_resource_version`, then reads | the remaining `providers`; released with the new `providers_digest` |
 | `status` | GetSandbox, GetSandboxPolicyStatus, and each provider's record and profile | the desk's facts and `providers_digest` |
 | `policy_get` | GetSandbox, GetSandboxPolicyStatus | `policy_digest`, `resource_version`, and the loaded `policy` itself in the canonical form its digest is computed from (left out when its JSON is over 64 KiB; contracts 0.75.0) |
@@ -216,6 +383,19 @@ The release is OWED from the moment the answer is written: the record names it i
 - **A change that completed but whose desk does not match** the request answers `unknown`.
 
 ### Recovery
+
+Provider connections have separate recovery rules: a settled request replays its
+record, a live request remains `running`, and an unfinished request found after
+restart becomes `unknown`. Credentials are never persisted, so recovery never
+reissues a provider write. Stage a fresh credential for a new request.
+
+A provider write is judged against the provider's profile as read just before
+it, and read back with its profile right after: if the profile changed in
+between, the answer is `unknown`, never `ready`. NVIDIA OpenShell's provider
+write takes no precondition on the profile's version, so the credential has by
+then been written under the changed profile. Only the desk backend's
+administrators can change a profile; a connect answered `unknown` should be
+checked before the credential is relied on.
 
 A change still `running` is never finished by the adapter on its own. The next call for its desk, `status` or a change, takes each one first, oldest first (`recover.rs`). A change whose first attempt is still running in the adapter is never taken.
 

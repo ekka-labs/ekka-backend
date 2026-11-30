@@ -554,7 +554,7 @@ fn a_verified_call_carries_its_credential_unshown_and_its_original_token() {
     let h = header(&token(), "govern-gate-token-v1", &k);
     let id = op_id();
     let ok = v.verify(&call(Operation::Stop, &h, &id, b"")).unwrap();
-    assert_eq!(ok.credential.expose(), "backend-credential");
+    assert_eq!(ok.credential.bearer(), Some("backend-credential"));
     assert_eq!(ok.gate_token, h);
     for shown in [format!("{ok:?}"), format!("{:?}", ok.credential)] {
         assert!(!shown.contains("backend-credential"), "{shown}");
@@ -562,8 +562,8 @@ fn a_verified_call_carries_its_credential_unshown_and_its_original_token() {
     let admitted = ok.admit().unwrap();
     assert!(!format!("{admitted:?}").contains("backend-credential"));
     assert_eq!(
-        admitted.verified().credential.expose(),
-        "backend-credential"
+        admitted.verified().credential.bearer(),
+        Some("backend-credential")
     );
 }
 

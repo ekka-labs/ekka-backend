@@ -639,7 +639,8 @@ async fn a_create_is_reissued_byte_for_byte() {
         .insert("CreateSandbox".into());
     let body = serde_json::to_vec(&json!({ "name": "desk-c", "image":
         "ghcr.io/example/desk@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "policy": crate::driver::tests::policy(), "providers": ["github"] }))
+        "policy": crate::driver::tests::policy(), "providers": ["github"],
+        "resources": { "cpu_millicores": 2000, "memory_mib": 4096 } }))
     .unwrap();
     let t = signed(1, "write", Some((&body, crate::driver::tests::grant())));
     let a = r.call(Operation::Create, "", 1, &body, &t).await;
@@ -705,7 +706,8 @@ async fn a_create_that_never_reached_the_desk_is_not_applied() {
         .insert("CreateSandbox".into());
     let body = serde_json::to_vec(&json!({ "name": "desk-c", "image":
         "ghcr.io/example/desk@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "policy": crate::driver::tests::policy(), "providers": ["github"] }))
+        "policy": crate::driver::tests::policy(), "providers": ["github"],
+        "resources": { "cpu_millicores": 2000, "memory_mib": 4096 } }))
     .unwrap();
     let t = signed(1, "write", Some((&body, crate::driver::tests::grant())));
     assert_eq!(
@@ -824,7 +826,8 @@ async fn an_ok_answer_with_no_sandbox_is_never_absent() {
         .insert("CreateSandbox".into());
     let body = serde_json::to_vec(&json!({ "name": "desk-c", "image":
         "ghcr.io/example/desk@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "policy": crate::driver::tests::policy(), "providers": ["github"] }))
+        "policy": crate::driver::tests::policy(), "providers": ["github"],
+        "resources": { "cpu_millicores": 2000, "memory_mib": 4096 } }))
     .unwrap();
     let t = signed(1, "write", Some((&body, crate::driver::tests::grant())));
     assert_eq!(
@@ -902,7 +905,8 @@ async fn a_create_settled_by_its_marker_after_the_key_rotated_reads_its_pins_fro
         .insert("CreateSandbox".into());
     let body = serde_json::to_vec(&json!({ "name": "desk-c", "image":
         "ghcr.io/example/desk@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "policy": crate::driver::tests::policy(), "providers": ["github"] }))
+        "policy": crate::driver::tests::policy(), "providers": ["github"],
+        "resources": { "cpu_millicores": 2000, "memory_mib": 4096 } }))
     .unwrap();
     let t = signed(1, "write", Some((&body, crate::driver::tests::grant())));
     assert_eq!(
@@ -1440,7 +1444,7 @@ fn the_contracts_settle_files_are_what_recovery_reads() {
 }
 
 /// Every refusal code the adapter can answer is one the contract names
-/// (0.67.0 adds NOT_APPLIED; 0.76.0 the three discovery codes; 0.83.0 the five grant_facts codes). The match below fails to compile when a code
+/// (0.67.0 adds NOT_APPLIED; 0.76.0 the three discovery codes; 0.83.0 the five grant_facts codes; 0.86.0 CONSTRAINT_RESOURCES). The match below fails to compile when a code
 /// is added without being listed here.
 #[test]
 fn every_answer_code_is_the_contracts() {
@@ -1464,6 +1468,7 @@ fn every_answer_code_is_the_contracts() {
             | ConstraintProviderConfigDigests
             | ConstraintEnvironmentKeys
             | ConstraintPolicyBaseline
+            | ConstraintResources
             | ConstraintCredentialEndpoint
             | FieldNotAllowed
             | OperationIdReused
@@ -1503,6 +1508,7 @@ fn every_answer_code_is_the_contracts() {
         ConstraintProviderConfigDigests,
         ConstraintEnvironmentKeys,
         ConstraintPolicyBaseline,
+        ConstraintResources,
         ConstraintCredentialEndpoint,
         FieldNotAllowed,
         OperationIdReused,
@@ -1645,5 +1651,122 @@ async fn grant_facts_never_runs_an_owed_release() {
             .release_pending
             .map(|p| p.outcome),
         Some("ready".to_string())
+    );
+}
+
+/// The desk loses its CPU and memory limit at the desk backend (an edit or a restore).
+fn drop_limit(r: &Rig, desk: &str) {
+    r.w.gw
+        .lock()
+        .unwrap()
+        .sandboxes
+        .get_mut(desk)
+        .unwrap()
+        .spec
+        .as_mut()
+        .unwrap()
+        .template
+        .as_mut()
+        .unwrap()
+        .resources = None;
+}
+
+/// A START THE GATEWAY NEVER SAW, under a grant with a limit, whose desk lost its limit before recovery: the
+/// re-issue reads the desk after its claim, finds no limit, and sends nothing. The start stays running and the
+/// desk stays held; it is never started without the limit its grant requires.
+#[tokio::test]
+async fn a_reissued_start_never_starts_a_desk_that_lost_its_limit() {
+    let mut r = rig().await;
+    r.w.gw.lock().unwrap().faults.answer.insert(
+        "StartSandbox".into(),
+        ekka_backend_fakegw::faults::Planted::Refused {
+            code: tonic::Code::Unavailable,
+            reason: None,
+        },
+    );
+    let a = r
+        .call(Operation::Start, DESK, 1, b"", &signed(1, "write", None))
+        .await;
+    assert_eq!(a.outcome, Outcome::Running, "{a:?}");
+    r.w.gw.lock().unwrap().faults.answer.clear();
+    let sent = r.sent("StartSandbox").len();
+    drop_limit(&r, DESK);
+    r.restart();
+    let s = r.status(DESK, 2).await;
+    assert_eq!(s.outcome, Outcome::Running, "{s:?}");
+    assert_eq!(
+        r.sent("StartSandbox").len(),
+        sent,
+        "the re-issue sends nothing"
+    );
+    assert_eq!(r.state(&rid(1)), State::Running);
+    assert!(r.held(DESK), "the desk stays held");
+}
+
+/// A START SETTLED BY A MARKER, whose desk lost its limit: the marker's read-back has no grant, so it holds the desk
+/// to the limit the start's record kept at admission, and the start is never recorded `ready`.
+#[tokio::test]
+async fn a_start_settled_by_a_marker_is_held_to_the_limit_its_record_kept() {
+    let r = rig().await;
+    r.w.gw
+        .lock()
+        .unwrap()
+        .lose_finalizer
+        .insert("StartSandbox".into());
+    let a = r
+        .call(Operation::Start, DESK, 1, b"", &signed(1, "write", None))
+        .await;
+    assert_eq!(a.outcome, Outcome::Running, "{a:?}");
+    r.w.gw.lock().unwrap().lose_finalizer.clear();
+    let kept = r.r.store().get(&rid(1)).unwrap().unwrap();
+    assert!(
+        kept.start_ceiling.is_some() && kept.start_limit_recorded,
+        "the record keeps the start's limit"
+    );
+    r.advance(Duration::hours(24));
+    drop_limit(&r, DESK);
+    r.marker(&rid(1), DESK, |_| {});
+    r.status(DESK, 2).await;
+    assert_ne!(
+        r.answer_of(&rid(1)).outcome,
+        Outcome::Ready,
+        "{:?}",
+        r.answer_of(&rid(1))
+    );
+}
+
+/// A START RECORDED BEFORE RECORDS KEPT ITS LIMIT (an earlier build): what it was held to cannot be told, so a
+/// marker never settles it `ready`, even when the desk holds a limit.
+#[tokio::test]
+async fn a_start_recorded_without_its_limit_is_never_settled_ready_by_a_marker() {
+    let r = rig().await;
+    r.w.gw
+        .lock()
+        .unwrap()
+        .lose_finalizer
+        .insert("StartSandbox".into());
+    let a = r
+        .call(Operation::Start, DESK, 1, b"", &signed(1, "write", None))
+        .await;
+    assert_eq!(a.outcome, Outcome::Running, "{a:?}");
+    r.w.gw.lock().unwrap().lose_finalizer.clear();
+    // The record as an earlier build wrote it: no limit kept.
+    let path =
+        r.w.dir
+            .path()
+            .join("state/operations")
+            .join(format!("{}.json", rid(1)));
+    let mut rec: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let o = rec.as_object_mut().unwrap();
+    assert!(o.remove("start_limit_recorded").is_some() && o.remove("start_ceiling").is_some());
+    std::fs::write(&path, serde_json::to_vec(&rec).unwrap()).unwrap();
+    r.advance(Duration::hours(24));
+    r.marker(&rid(1), DESK, |_| {});
+    r.status(DESK, 2).await;
+    assert_ne!(
+        r.answer_of(&rid(1)).outcome,
+        Outcome::Ready,
+        "{:?}",
+        r.answer_of(&rid(1))
     );
 }

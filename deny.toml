@@ -13,6 +13,7 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 # Each advisory accepted on purpose, by its exact id, with the reason.
 ignore = [
   { id = "RUSTSEC-2026-0543", reason = "unmaintained, no known vulnerability; replacement tracked privately" },
+  { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend only: curve25519-dalek 4.1.3 reaches it only when built with nightly, and rust-toolchain.toml pins stable 1.92 for every build; the upgrade to 5.1 is tracked privately" },
 ]
 
 [licenses]

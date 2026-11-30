@@ -13,7 +13,7 @@ use crate::fake_gateway::{self, Shared};
 use crate::fake_issuer;
 use crate::normalize::{message, PROVIDER_PROFILE};
 use crate::providers::{config_digest_of, Input, PROVIDER};
-use crate::signin::{Issuer, Tokens};
+use crate::signin::{Bearer, Issuer, Tokens};
 
 const SECRET: &str = "s3cr3t+PLANTED/value";
 const GW_TOKEN: &str = "gw-token-1";
@@ -250,7 +250,9 @@ async fn a_gateway_call_that_never_answers_fails_at_its_time_limit() {
     )
     .unwrap();
     let started = std::time::Instant::now();
-    let got = g.sandbox(GW_TOKEN, "code-desk").await;
+    let got = g
+        .sandbox(&Bearer::fixed(GW_TOKEN.to_string().into()), "code-desk")
+        .await;
     assert_eq!(got.err(), Some(crate::gateway::GatewayError::Unavailable));
     assert!(
         started.elapsed() < Duration::from_secs(3),
@@ -287,7 +289,7 @@ async fn every_provider_is_listed_across_every_page() {
         }
         s.provider_page_size = Some(2);
     }
-    let bearer = tokens.bearer(SECRET).await.unwrap();
+    let bearer = Bearer::fixed(tokens.bearer(SECRET).await.unwrap());
     let got = client.providers(&bearer).await.unwrap();
     assert_eq!(names(&got), ["a", "b", "c", "d", "e"]);
     let s = gw.lock().unwrap();
@@ -306,7 +308,7 @@ async fn every_provider_is_listed_across_every_page() {
 #[tokio::test]
 async fn a_workspace_with_no_provider_lists_none() {
     let (tokens, client, _gw, _idp) = setup().await;
-    let bearer = tokens.bearer(SECRET).await.unwrap();
+    let bearer = Bearer::fixed(tokens.bearer(SECRET).await.unwrap());
     assert!(client.providers(&bearer).await.unwrap().is_empty());
 }
 
@@ -334,7 +336,7 @@ async fn a_list_not_read_whole_is_refused_never_cut_short() {
             s.provider_page_size = Some(2);
             s.fail_provider_page = Some((page, code));
         }
-        let bearer = tokens.bearer(SECRET).await.unwrap();
+        let bearer = Bearer::fixed(tokens.bearer(SECRET).await.unwrap());
         assert_eq!(
             client.providers(&bearer).await.unwrap_err(),
             want,
@@ -343,7 +345,7 @@ async fn a_list_not_read_whole_is_refused_never_cut_short() {
     }
     let (tokens, client, gw, _idp) = setup().await;
     gw.lock().unwrap().endless_provider_pages = true;
-    let bearer = tokens.bearer(SECRET).await.unwrap();
+    let bearer = Bearer::fixed(tokens.bearer(SECRET).await.unwrap());
     assert_eq!(
         client.providers(&bearer).await.unwrap_err(),
         GatewayError::Incomplete
@@ -351,7 +353,10 @@ async fn a_list_not_read_whole_is_refused_never_cut_short() {
     assert_eq!(gw.lock().unwrap().calls.len(), 100, "stops at MAX_PAGES");
     let (_tokens, client, _gw, _idp) = setup().await;
     assert_eq!(
-        client.providers("not-the-token").await.unwrap_err(),
+        client
+            .providers(&Bearer::fixed("not-the-token".to_string().into()))
+            .await
+            .unwrap_err(),
         GatewayError::Unauthenticated
     );
 }

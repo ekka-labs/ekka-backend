@@ -280,7 +280,15 @@ fn the_checks_are_the_published_schemas() {
     assert_eq!(g["additionalProperties"], false);
     assert_eq!(
         keys(&g["properties"]),
-        ["ca_pem_path", "client_id", "issuer", "url", "workspace"]
+        [
+            "ca_pem_path",
+            "client_id",
+            "issuer",
+            "signin",
+            "url",
+            "workspace"
+        ],
+        "the adapter reads backend_gateway.signin: the vendored contracts must publish it"
     );
     let mut greq: Vec<&str> = g["required"]
         .as_array()
@@ -324,6 +332,54 @@ fn the_checks_are_the_published_schemas() {
     assert_eq!(a["pattern"], "^(/[A-Za-z0-9_.-]+)+$");
     assert_eq!(a["maxLength"], 255);
     assert_eq!(a["not"]["pattern"], "(^|/)\\.\\.?(/|$)");
+
+    // backend_gateway.signin: exactly the two modes `SignInMode` reads, each
+    // closed, with the checks `check` makes.
+    let modes = g["properties"]["signin"]["oneOf"].as_array().unwrap();
+    assert_eq!(modes.len(), 2);
+    let mode = |i: usize| &modes[i];
+    for (i, name, required) in [
+        (0, "client_credentials.v1", vec!["mode"]),
+        (
+            1,
+            "ekka_desk_pass.v1",
+            vec!["gateway_id", "installation_id", "key_path", "mode"],
+        ),
+    ] {
+        let m = mode(i);
+        assert_eq!(m["properties"]["mode"]["const"], name);
+        assert_eq!(m["additionalProperties"], false, "{name}");
+        let mut req: Vec<&str> = m["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        req.sort_unstable();
+        assert_eq!(req, required, "{name}");
+        let mut props = keys(&m["properties"]);
+        props.sort();
+        assert_eq!(props, required, "{name}");
+    }
+    let pass = &mode(1)["properties"];
+    assert_eq!(pass["installation_id"]["$ref"], "#/$defs/uuid");
+    assert_eq!(pass["key_path"]["$ref"], "#/$defs/absolute_path");
+    assert_eq!(
+        pass["gateway_id"]["pattern"],
+        "^urn:ekka:desk-gateway:(production|development):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    );
+    assert_eq!(
+        g["if"],
+        json!({ "required": ["signin"], "properties": { "signin": { "required": ["mode"], "properties": { "mode": { "const": "ekka_desk_pass.v1" } } } } })
+    );
+    assert_eq!(
+        g["then"],
+        json!({ "properties": { "issuer": { "pattern": "^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/oidc/orgs/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" } } })
+    );
+    // The contract's own desk-pass sample loads, and is that mode.
+    let f = file(&vendored("samples/adapter-config.desk-pass.json"), 0o600);
+    let l = load(f.path(), uid()).unwrap();
+    assert_eq!(l.config.backend_gateway.signin.name(), "ekka_desk_pass.v1");
 }
 
 /// The issuer is required: the adapter has nowhere else to learn where its
@@ -458,6 +514,187 @@ fn the_published_schemas_values_are_refused_by_name() {
             // A key left to its default is not in `good()`: set it.
             None => v[&at[1..]] = bad.clone(),
         }
+        let c: Config = serde_json::from_value(v).unwrap();
+        let e = check(&c).unwrap_err();
+        assert!(e.contains(want), "{at} = {bad}: {e}");
+    }
+}
+
+fn desk_pass() -> Value {
+    let mut v = good();
+    v["backend_gateway"]["issuer"] =
+        json!("https://govern.example/oidc/orgs/11111111-1111-4111-8111-111111111111");
+    v["backend_gateway"]["signin"] = json!({
+        "mode": "ekka_desk_pass.v1",
+        "installation_id": "2f8e7d6c-5b4a-4392-8170-6e5d4c3b2a19",
+        "gateway_id": "urn:ekka:desk-gateway:development:0b6f4a52-1c3d-4e5f-8a9b-0c1d2e3f4a5b",
+        "key_path": "/private/var/db/ekka-dev/501/backend/adapter-key.pem"
+    });
+    v
+}
+
+/// THE SIGN-IN IS CHOSEN BY THE FILE, NEVER GUESSED: a file that names none
+/// is `client_credentials.v1`, as every file written before the field was;
+/// a named mode is exactly that mode, and each mode takes its own keys only.
+#[test]
+fn the_sign_in_is_client_credentials_unless_the_file_names_another() {
+    use super::SignInMode;
+    let l = load(file(&good(), 0o600).path(), uid()).unwrap();
+    assert_eq!(
+        l.config.backend_gateway.signin,
+        SignInMode::ClientCredentials {}
+    );
+    assert!(
+        l.start_line().ends_with("sign-in client_credentials.v1"),
+        "{}",
+        l.start_line()
+    );
+
+    let mut v = good();
+    v["backend_gateway"]["signin"] = json!({ "mode": "client_credentials.v1" });
+    let l = load(file(&v, 0o600).path(), uid()).unwrap();
+    assert_eq!(
+        l.config.backend_gateway.signin,
+        SignInMode::ClientCredentials {}
+    );
+
+    let l = load(file(&desk_pass(), 0o600).path(), uid()).unwrap();
+    assert_eq!(l.config.backend_gateway.signin.name(), "ekka_desk_pass.v1");
+    let line = l.start_line();
+    assert!(
+        line.contains("sign-in ekka_desk_pass.v1 as adapter/2f8e7d6c-5b4a-4392-8170-6e5d4c3b2a19 for urn:ekka:desk-gateway:development:0b6f4a52-1c3d-4e5f-8a9b-0c1d2e3f4a5b"),
+        "{line}"
+    );
+
+    for (signin, want) in [
+        (json!(null), "invalid type"),
+        (json!({}), "missing field `mode`"),
+        (json!({ "mode": "keycloak" }), "unknown variant"),
+        (json!({ "mode": "ekka_desk_pass.v2" }), "unknown variant"),
+        (
+            json!({ "mode": "client_credentials.v1", "key_path": "/k.pem" }),
+            "unknown field `key_path`",
+        ),
+        (
+            json!({ "mode": "ekka_desk_pass.v1", "installation_id": "2f8e7d6c-5b4a-4392-8170-6e5d4c3b2a19",
+                    "gateway_id": "urn:ekka:desk-gateway:development:0b6f4a52-1c3d-4e5f-8a9b-0c1d2e3f4a5b" }),
+            "missing field `key_path`",
+        ),
+        (
+            {
+                let mut s = desk_pass()["backend_gateway"]["signin"].clone();
+                s["client_secret"] = json!("x");
+                s
+            },
+            "unknown field `client_secret`",
+        ),
+    ] {
+        let mut v = good();
+        v["backend_gateway"]["signin"] = signin.clone();
+        let e = load(file(&v, 0o600).path(), uid()).unwrap_err();
+        assert!(
+            e.starts_with("CONFIG_INVALID") && e.contains(want),
+            "{signin}: {e}"
+        );
+    }
+}
+
+/// Each value a desk-pass sign-in may not hold is refused by name: the
+/// installation and gateway ids as Govern writes them, an absolute key path,
+/// and Govern's issuer for THIS organization (the pass, the proof and the
+/// operation's Gate Token are sent there).
+#[test]
+fn a_desk_pass_sign_in_value_the_adapter_may_not_hold_is_refused_by_name() {
+    check(&serde_json::from_value(desk_pass()).unwrap()).unwrap();
+    let mut v = desk_pass();
+    v["backend_gateway"]["signin"]["gateway_id"] =
+        json!("urn:ekka:desk-gateway:production:0b6f4a52-1c3d-4e5f-8a9b-0c1d2e3f4a5b");
+    check(&serde_json::from_value(v).unwrap()).unwrap();
+    let mut v = desk_pass();
+    v["backend_gateway"]["issuer"] =
+        json!("https://govern.example:8443/oidc/orgs/11111111-1111-4111-8111-111111111111");
+    check(&serde_json::from_value(v).unwrap()).unwrap();
+
+    let gw = "urn:ekka:desk-gateway:development:0b6f4a52-1c3d-4e5f-8a9b-0c1d2e3f4a5b";
+    let cases = vec![
+        (
+            "installation_id",
+            "/backend_gateway/signin/installation_id",
+            json!(""),
+        ),
+        (
+            "installation_id",
+            "/backend_gateway/signin/installation_id",
+            json!("2F8E7D6C-5B4A-4392-8170-6E5D4C3B2A19"),
+        ),
+        (
+            "gateway_id",
+            "/backend_gateway/signin/gateway_id",
+            json!("0b6f4a52-1c3d-4e5f-8a9b-0c1d2e3f4a5b"),
+        ),
+        (
+            "gateway_id",
+            "/backend_gateway/signin/gateway_id",
+            json!("urn:ekka:desk-gateway:staging:0b6f4a52-1c3d-4e5f-8a9b-0c1d2e3f4a5b"),
+        ),
+        (
+            "gateway_id",
+            "/backend_gateway/signin/gateway_id",
+            json!("urn:ekka:desk-gateway:development:0B6F4A52-1C3D-4E5F-8A9B-0C1D2E3F4A5B"),
+        ),
+        (
+            "gateway_id",
+            "/backend_gateway/signin/gateway_id",
+            json!(format!("{gw}:x")),
+        ),
+        (
+            "key_path",
+            "/backend_gateway/signin/key_path",
+            json!("adapter-key.pem"),
+        ),
+        (
+            "key_path",
+            "/backend_gateway/signin/key_path",
+            json!("/var/db/../adapter-key.pem"),
+        ),
+        (
+            "key_path",
+            "/backend_gateway/signin/key_path",
+            json!(format!(
+                "{}\nMIGHAgEAMBMGByqGSM49",
+                concat!("-----BEGIN ", "PRIVATE KEY-----")
+            )),
+        ),
+        // The client-credentials issuer, another organization's, and more path.
+        (
+            "Govern's issuer",
+            "/backend_gateway/issuer",
+            json!("https://desks.example/realms/ekka-desks"),
+        ),
+        (
+            "Govern's issuer",
+            "/backend_gateway/issuer",
+            json!("https://govern.example/oidc/orgs/22222222-2222-4222-8222-222222222222"),
+        ),
+        (
+            "Govern's issuer",
+            "/backend_gateway/issuer",
+            json!("https://govern.example/oidc/orgs/11111111-1111-4111-8111-111111111111/token"),
+        ),
+        (
+            "Govern's issuer",
+            "/backend_gateway/issuer",
+            json!("https://govern.example/x/oidc/orgs/11111111-1111-4111-8111-111111111111"),
+        ),
+        (
+            "issuer",
+            "/backend_gateway/issuer",
+            json!("http://govern.example/oidc/orgs/11111111-1111-4111-8111-111111111111"),
+        ),
+    ];
+    for (want, at, bad) in cases {
+        let mut v = desk_pass();
+        *v.pointer_mut(at).unwrap() = bad.clone();
         let c: Config = serde_json::from_value(v).unwrap();
         let e = check(&c).unwrap_err();
         assert!(e.contains(want), "{at} = {bad}: {e}");

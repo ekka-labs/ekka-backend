@@ -30,6 +30,8 @@ rustix         = { version = "1.1", default-features = false, features = ["std",
 ed25519-dalek  = { version = "2", default-features = false, features = ["std"] }
 chrono         = { version = "0.4", default-features = false, features = ["std", "clock"] }
 prost          = { workspace = true }
+# A desk's CPU and memory limit is a template `google.protobuf.Struct`.
+prost-types    = { workspace = true }
 prost-reflect  = { workspace = true }
 openshell-proto = { path = "../openshell-proto" }
 # The gateway and its sign-in service: tonic over rustls with the ring backend
@@ -38,6 +40,9 @@ openshell-proto = { path = "../openshell-proto" }
 tonic          = { workspace = true, features = ["tls-ring", "tls-webpki-roots"] }
 reqwest        = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 url            = "2"
+# Under ekka_desk_pass.v1, the installation's ES256 key signs each proof:
+# ring, which rustls already builds on, so no new crate.
+ring           = "0.17"
 # A call's backend credential is zeroed in memory when the call ends.
 zeroize        = "1"
 # An operation's request id is a UUIDv5, so a redelivery maps to the same id.

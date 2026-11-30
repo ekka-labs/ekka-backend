@@ -313,7 +313,8 @@ impl Recovery {
         // claim. So it acts without re-checking the stored token, under an
         // admission that can only read (`Backend::read_back`): a Govern key
         // rotated since never holds a settled desk forever.
-        let reader = Admitted::for_read_back(rid, &rec.operation_id_header, credential.clone());
+        let reader = Admitted::for_read_back(rid, &rec.operation_id_header, credential.clone())
+            .with_recorded_start(rec.recorded_start());
         match self.fence(b, &reader, rec, admitted_at).await {
             Fence::Stopped => {
                 let answer = b
@@ -353,6 +354,17 @@ impl Recovery {
                 return None;
             }
         };
+        // A re-issue is sent under the CURRENT call's sign-in: under a desk
+        // pass, one exchanged for the current call's Gate Token, since the
+        // stored one has long expired. So the audit can join the two, the
+        // original operation and its Gate Token are logged beside it.
+        tracing::info!(
+            request_id = rid,
+            operation_id = %rec.operation_id_header,
+            stored_token_id = %recovered.token_id,
+            current_token_id = %credential.gate_token().token_id,
+            "operationReissued"
+        );
         let a = Admitted::for_recovery(recovered, rid, &rec.gate_token, credential.clone());
         // The send is BRACKETED by the driver, durably: its start right
         // before the gateway call (after the token is in hand, nothing
