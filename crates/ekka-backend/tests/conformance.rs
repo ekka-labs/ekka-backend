@@ -185,6 +185,8 @@ fn grant() -> Value {
         .map(|p| json!(digest("policy", p)))
         .collect();
     g["provider_config_digests"] = json!({ "github": digest("provider", &provider_fixture()) });
+    // The most CPU and memory one desk may ask (contracts 0.86.0).
+    g["resources"] = json!({ "max_cpu_millicores": 4000, "max_memory_mib": 8192 });
     g
 }
 
@@ -363,6 +365,9 @@ struct Call {
     /// The `Authorization: Bearer` value; `None` sends no such header (a
     /// desk-pass install has no client secret to add).
     credential: Option<String>,
+    /// The `x-ekka-provider-credentials` header a governed provider connect
+    /// carries; `None` sends no such header.
+    provider_header: Option<String>,
 }
 
 /// How the adapter under test signs in.
@@ -656,6 +661,7 @@ impl Harness {
             gate_token: None,
             no_gate_token: false,
             credential: self.bearer.map(str::to_string),
+            provider_header: None,
         }
     }
 
@@ -675,8 +681,13 @@ impl Harness {
             .as_ref()
             .map(|b| format!("authorization: Bearer {b}\r\n"))
             .unwrap_or_default();
+        let provider_header = c
+            .provider_header
+            .as_ref()
+            .map(|v| format!("x-ekka-provider-credentials: {v}\r\n"))
+            .unwrap_or_default();
         let head = format!(
-            "{} {} HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n{gate}{authorization}x-ekka-operation-id: {}\r\nx-ekka-backend-contract: ekka.backend.v1\r\n\r\n",
+            "{} {} HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n{gate}{authorization}x-ekka-operation-id: {}\r\nx-ekka-backend-contract: ekka.backend.v1\r\n{provider_header}\r\n",
             c.method,
             c.path,
             c.body.len(),
@@ -724,7 +735,8 @@ impl Harness {
 
     fn create_body(&self, policy: Value) -> Value {
         json!({ "name": DESK, "image": IMAGE, "policy": policy,
-                "providers": ["github"], "environment": { "TZ": "UTC" } })
+                "providers": ["github"], "environment": { "TZ": "UTC" },
+                "resources": { "cpu_millicores": 2000, "memory_mib": 4096 } })
     }
 
     async fn create(&mut self, body: &Value) -> (Reply, String) {
@@ -986,8 +998,8 @@ async fn a_call_without_a_valid_authorization_reaches_nothing() {
     h.send(&c).await.assert_refused("CREDENTIAL_MISSING");
 
     let mut c = h.call("POST", "/v1/providers", None, Grant::write(&grant));
-    c.gate_token = None;
-    h.send(&c).await.assert_refused("NOT_AVAILABLE");
+    c.gate_token = Some(String::new());
+    h.send(&c).await.assert_refused("TOKEN_INVALID");
 
     let c = h.call(
         "POST",
@@ -2571,3 +2583,8 @@ async fn a_reissue_logs_the_original_operation_and_both_gate_tokens() {
     drop(g);
     h.assert_no_secret_shown();
 }
+
+#[path = "conformance/provider_connections.rs"]
+mod provider_connections;
+#[path = "conformance/resources.rs"]
+mod resources;
