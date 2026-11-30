@@ -155,5 +155,31 @@ commit 1 "" "a private repo link after a squash subject fails" $'Verify the gate
 commit 1 "" "a reference into another repository fails" $'Verify the gate token\n\nRefs someone/else#12'
 commit 1 "" "a co-author line after a squash subject fails" $'Verify the gate token (#11)\n\nCo-authored-by: Someone <someone@example.com>'
 
+
+# A commit already on main is named in ci/public-words-published-commits.txt by its full id and a reason.
+published() {  # published <want rc> <private words or ""> <name> <message> <list line: ID is the commit's id> [main ref]
+  local want=$1 private=$2 name=$3 msg=$4 line=$5 main=${6:-HEAD} d rc id
+  d=$(fresh)
+  git -C "$d" -c user.name=EKKA -c user.email=ops@example.com commit -q -m "Verify the gate token"
+  git -C "$d" tag before
+  git -C "$d" -c user.name=EKKA -c user.email=ops@example.com commit -q --allow-empty -m "$msg"
+  id=$(git -C "$d" rev-parse HEAD)
+  mkdir -p "$d/ci"
+  printf '%s\n' "${line//ID7/${id:0:7}}" | sed "s/BEFORE/$(git -C "$d" rev-parse before)/; s/ID/$id/" > "$d/ci/public-words-published-commits.txt"
+  env -u GITHUB_ACTIONS PUBLIC_WORDS_PRIVATE="$private" PUBLIC_WORDS_MAIN="$main" bash "$GUARD" --commits "$d" >/dev/null 2>&1
+  rc=$?
+  rm -rf "$d"
+  if [ "$rc" -eq "$want" ]; then echo "ok    $name"; else echo "FAIL  $name: exit $rc, wanted $want"; fails=$((fails + 1)); fi
+}
+published 0 "" "a named commit with a ticket number passes" $'Lands two pull requests\n\nsign-in (#28) and limits (#23)' "ID merged before the list existed"
+published 2 "" "a commit named by a short id stops the guard" $'Lands two pull requests\n\nsign-in (#28)' "ID7 merged before the list existed"
+published 1 "" "a list naming another commit does not cover this one" $'Lands two pull requests\n\nsign-in (#28)' "BEFORE another commit already on main"
+published 1 "Acmecorp" "a named commit is still checked for private names" $'Lands two pull requests for Acmecorp' "ID merged before the list existed"
+published 2 "" "a list line with no reason stops the guard" $'Verify the gate token' "ID"
+published 2 "" "a list line that is not an id stops the guard" $'Verify the gate token' "main merged before the list existed"
+published 2 "" "a named commit not yet on main stops the guard (a pull request naming its own commit)" $'Lands two pull requests\n\nsign-in (#28)' "ID merged before the list existed" before
+published 2 "" "a main branch that cannot be read stops the guard" $'Lands two pull requests\n\nsign-in (#28)' "ID merged before the list existed" no-such-branch
+published 0 "" "comment and blank lines in the list are allowed" $'Verify\n\nsee (#12)' $'# why this list exists\n\nID the reason'
+
 if [ "$fails" -gt 0 ]; then echo "public-words.test: $fails case(s) failed"; exit 1; fi
 echo "public-words.test: all cases passed"

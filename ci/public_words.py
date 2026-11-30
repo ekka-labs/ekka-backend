@@ -33,6 +33,15 @@ itself on a squash merge: " (#<number>)" once, at the very end of the first
 line. It is taken off that line before the line is read; anywhere else a
 number after # is a ticket number and fails.
 
+A commit already on the default branch cannot be reworded: the branch refuses
+a force push, and its message is already public. Such a commit is named, by
+its full 40-character id and a reason, in ci/public-words-published-commits.txt
+under the repository root. A named commit skips group A and the co-author rule;
+private names are still checked in it. A named commit must already be on
+the default branch (PUBLIC_WORDS_MAIN, origin/main by default), so a pull request
+cannot name its own commit. A line in that file that is not an id
+and a reason stops the guard with exit 2.
+
 Names that must not appear here cannot be listed here either, since that would
 publish them: they come from the environment, one regular expression per line
 in PUBLIC_WORDS_PRIVATE, which CI sets from a repository secret. A hit on one
@@ -163,21 +172,62 @@ def scan(lines, patterns, path, hits, show=True, desk_words=False):
                 break
 
 
+PUBLISHED = "ci/public-words-published-commits.txt"
+PUBLISHED_LINE = re.compile(r"^([0-9a-f]{40})\s+(\S.*)$")
+
+
+def published(root):
+    """The commits named in PUBLISHED, by full id; None when a line is not an id and a reason."""
+    try:
+        with open(os.path.join(root, PUBLISHED), encoding="utf-8") as f:
+            lines = f.read().split("\n")
+    except FileNotFoundError:
+        return set()
+    ids = set()
+    for n, line in enumerate(lines, 1):
+        if not line.strip() or line.startswith("#"):
+            continue
+        m = PUBLISHED_LINE.match(line)
+        if not m:
+            print(f"public-words: {PUBLISHED}:{n} is not a full commit id and a reason", file=sys.stderr)
+            return None
+        ids.add(m.group(1))
+    # A listed commit must already be on the default branch: a pull request whose second commit names its first
+    # would otherwise exempt itself and keep that id through a merge commit.
+    main = os.environ.get("PUBLIC_WORDS_MAIN", "origin/main")
+    for i in sorted(ids):
+        try:
+            on_main = subprocess.run(["git", "merge-base", "--is-ancestor", i, main], cwd=root,
+                                     capture_output=True).returncode == 0
+        except OSError:
+            on_main = False
+        if not on_main:
+            print(f"public-words: {PUBLISHED} names {i[:7]}, which is not on {main}; only a commit already on "
+                  "the default branch can be named", file=sys.stderr)
+            return None
+    return ids
+
+
 def commits(root, private):
     """Every commit message reachable from HEAD, checked against group A and the private names."""
+    named = published(root)
+    if named is None:
+        return 2
     try:
-        log = subprocess.run(["git", "log", "--format=%x00%h%n%B"], cwd=root, capture_output=True, text=True,
+        log = subprocess.run(["git", "log", "--format=%x00%H%n%B"], cwd=root, capture_output=True, text=True,
                              check=True).stdout
     except (OSError, subprocess.CalledProcessError):
         print("public-words: no commits to read", file=sys.stderr)
         return 2
     hits = []
     for entry in log.split("\x00")[1:]:
-        sha, _, body = entry.partition("\n")
+        full, _, body = entry.partition("\n")
+        sha = full[:7]
         lines = body.split("\n")
         lines[0] = SQUASH_SUFFIX.sub("", lines[0], count=1)
         lines = [line for line in lines if not OWN_TRAILER.match(line)]
-        scan(lines, A_COMMITS + [TRAILER], f"commit {sha}", hits)
+        if full not in named:
+            scan(lines, A_COMMITS + [TRAILER], f"commit {sha}", hits)
         scan(lines, private, f"commit {sha}", hits, show=False)
     for h in hits:
         print(f"public-words: {h}")

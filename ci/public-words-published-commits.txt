@@ -1,0 +1,5 @@
+# Commits already on main whose message the commit check refuses. Main refuses a force push and these messages
+# are already public, so they cannot be reworded. One per line: the full 40-character id, then why.
+# A named commit skips the internal-history word rules; private names are still checked in it.
+# See ci/public_words.py. Add a line only for a commit already on main, in a reviewed pull request.
+61f16715b8591203cfc8e6a770fdeb4f0999e8d5 the merge of four pull requests names each by its number in this public repository; nothing private
