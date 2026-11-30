@@ -51,7 +51,7 @@ use crate::token::Admitted;
 pub const DESK_LABEL: &str = "ekka.ai/desk";
 pub const OPERATION_LABEL: &str = "ekka.ai/operation";
 /// The desk's EKKA ID, as the Enclave minted it at create.
-pub const DESK_ID_LABEL: &str = "ekka.ai/desk-id";
+pub const DESK_ID_LABEL: &str = crate::enforce::DESK_ID_LABEL;
 /// The annotation the Enclave's auto-registration reads as the desk's
 /// REQUIRED providers.
 pub const PROVIDERS_ANNOTATION: &str = "ekka.ai/desk-providers";
@@ -891,6 +891,8 @@ impl Backend {
             policy: &body.policy,
             providers: &body.providers,
             resources: body.resources,
+            command: body.services.as_ref().map(|s| s.main_command()),
+            desk_id: body.desk_id.as_deref(),
         };
         self.finish(
             a,

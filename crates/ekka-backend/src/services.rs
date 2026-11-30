@@ -4,6 +4,11 @@
 //! image) the desk's one main program and passes it the service list as ONE argument: never the environment, never a
 //! file in the desk. OpenShell's own restart is set to never, because it replaces the whole desk; init restarts only
 //! the service that failed. A create with no services leaves the desk exactly as before.
+//!
+//! Who may choose them: whoever holds a token for the create. Govern signs the token for the exact body, services
+//! included, so nobody can swap them afterwards; the grant itself does not list services. A desk grant already lets
+//! its holder run code in the desk (jobs do), so a service adds no authority a desk grant did not give: it runs inside
+//! the approved image, under the approved policy, with the approved providers and limits, and nothing else.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -41,6 +46,34 @@ pub(crate) struct Services {
     pub services: Vec<Service>,
 }
 
+/// The create body's `services` as the contract states it: an object whose
+/// `services` are objects. Present means a list: `null` is not one, and an
+/// array in place of an object (which a derived reader would take by
+/// position) is refused.
+///
+/// # Errors
+/// Anything but that shape.
+pub(crate) fn present<'de, D>(d: D) -> Result<Option<Services>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    let v = serde_json::Value::deserialize(d)?;
+    let objects = v.as_object().is_some_and(|o| {
+        o.get("services")
+            .and_then(serde_json::Value::as_array)
+            .is_none_or(|items| items.iter().all(serde_json::Value::is_object))
+    });
+    if !objects {
+        return Err(D::Error::custom(
+            "services must be an object of service objects",
+        ));
+    }
+    serde_json::from_value(v)
+        .map(Some)
+        .map_err(D::Error::custom)
+}
+
 impl Services {
     /// The whole list is valid, or nothing of it is used.
     pub(crate) fn check(&self) -> Result<(), &'static str> {
@@ -56,8 +89,11 @@ impl Services {
                 return Err("a service name is not a plain name, or is declared twice");
             }
             match s.command.first() {
-                Some(p) if p.starts_with('/') => {}
+                Some(p) if p.starts_with('/') && p.len() >= 2 => {}
                 _ => return Err("a service's program must be an absolute path"),
+            }
+            if s.command.iter().skip(1).any(String::is_empty) {
+                return Err("a service's argument is empty");
             }
             if s.command.len() > 32 || s.command.iter().any(|a| a.len() > 1024 || a.contains('\0'))
             {

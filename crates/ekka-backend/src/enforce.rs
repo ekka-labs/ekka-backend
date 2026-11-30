@@ -54,17 +54,26 @@ pub(crate) struct CreateBody {
     /// refuses a create without one.
     #[serde(default)]
     pub resources: Option<crate::resources::Resources>,
-    /// Programs the desk starts with and keeps running.
-    #[serde(default)]
+    /// Programs the desk starts with and keeps running. Absent: none; `null`
+    /// is refused.
+    #[serde(default, deserialize_with = "crate::services::present")]
     pub services: Option<crate::services::Services>,
     /// The desk's EKKA ID, minted by the Enclave at create: a lowercase UUID. The adapter puts it in the desk as
     /// `EKKA_DESK_ID` and on the `ekka.ai/desk-id` label; the caller's environment may never set it.
-    #[serde(default)]
+    /// Absent: none; `null` is refused.
+    #[serde(default, deserialize_with = "some_string")]
     pub desk_id: Option<String>,
+}
+
+/// A field that, when present, is a string: `null` is refused, not read as absent.
+fn some_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
 }
 
 /// The variable a desk reads its EKKA ID from. Set by the adapter from `desk_id`, never by a caller.
 pub(crate) const DESK_ID_ENV: &str = "EKKA_DESK_ID";
+/// The label a desk carries its EKKA ID on.
+pub(crate) const DESK_ID_LABEL: &str = "ekka.ai/desk-id";
 
 /// A desk ID: a lowercase UUID, 8-4-4-4-12 hex digits.
 pub(crate) fn desk_id(s: &str) -> bool {
@@ -497,6 +506,12 @@ pub(crate) struct Expected<'a> {
     /// The limit asked; `None` only for an operation an older adapter
     /// recorded, whose desk must then hold none.
     pub resources: Option<crate::resources::Resources>,
+    /// The exact main program when the create declared services; `None`:
+    /// none was sent, and the gateway's own default stands.
+    pub command: Option<Vec<String>>,
+    /// The desk's EKKA ID when the create carried one; `None`: the desk must
+    /// carry none, in its environment or on its label.
+    pub desk_id: Option<&'a str>,
 }
 
 /// The POST-WRITE comparison: the sandbox the backend reports
@@ -535,7 +550,28 @@ pub(crate) fn result_matches(e: &Expected<'_>, sandbox: &Value) -> bool {
         // must hold none, as it always did.
         None => held == crate::resources::Held::None,
     };
-    image_ok && providers_ok && policy_ok && template_ok && resources_ok
+    // Declared services: exactly the main program sent, and the gateway never
+    // replaces the desk. None declared: no command was sent (the gateway's
+    // default stands) and the restart policy is the gateway's default, which it
+    // stores as never.
+    let restart = &spec["restartPolicy"];
+    let never = restart == "SANDBOX_RESTART_POLICY_NEVER" || restart == 1;
+    let launch_ok = match &e.command {
+        Some(want) => {
+            let got: Option<Vec<&str>> = spec["command"]
+                .as_array()
+                .map(|a| a.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
+                .and_then(|v| v);
+            got.is_some_and(|g| g.iter().copied().eq(want.iter().map(String::as_str))) && never
+        }
+        None => never || restart.is_null(),
+    };
+    // The desk's EKKA ID, in its environment and on its label, exactly as sent,
+    // and neither when none was.
+    let env_id = spec["environment"][DESK_ID_ENV].as_str();
+    let label_id = sandbox["metadata"]["labels"][DESK_ID_LABEL].as_str();
+    let identity_ok = env_id == e.desk_id && label_id == e.desk_id;
+    image_ok && providers_ok && policy_ok && template_ok && resources_ok && launch_ok && identity_ok
 }
 
 #[cfg(test)]

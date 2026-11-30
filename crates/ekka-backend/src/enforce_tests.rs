@@ -2,6 +2,7 @@
 //! the code of the limit, before any backend call; one planted post-write
 //! mismatch for each compared part answers `unknown`.
 
+use super::{DESK_ID_ENV, DESK_ID_LABEL};
 use serde_json::{json, Value};
 
 use super::{
@@ -506,6 +507,8 @@ fn a_resulting_desk_that_differs_from_the_request_does_not_match() {
         policy: &policy(),
         providers: &providers,
         resources: Some(LIMIT),
+        command: None,
+        desk_id: None,
     };
     let made = || {
         json!({ "spec": { "template": { "image": IMAGE, "resources": { "limits": { "cpu": "2000m", "memory": "4096Mi" } } },
@@ -728,4 +731,107 @@ fn a_discovery_desk_reaches_the_public_internet_only_inside_the_grant() {
 fn a_follow_form_is_not_desk_limits() {
     let follow = json!({"follow": {"grant": "org_desks"}, "requires_role": "admin"});
     assert_eq!(grant(Some(&follow)).unwrap_err(), Code::ConstraintsInvalid);
+}
+
+/// Services and the desk's ID in the post-write comparison: exactly what was
+/// sent, and nothing of them when nothing was.
+#[test]
+fn a_resulting_desk_carries_exactly_its_services_and_id() {
+    let providers = vec!["github".to_string()];
+    let id = "3f2b8c1e-9a4d-4e6f-8b2a-1c3d5e7f9a0b";
+    let cmd = vec![
+        "/usr/local/bin/ekka-desk-init".to_string(),
+        "{}".to_string(),
+    ];
+    let e = Expected {
+        image: IMAGE,
+        policy: &policy(),
+        providers: &providers,
+        resources: Some(LIMIT),
+        command: Some(cmd.clone()),
+        desk_id: Some(id),
+    };
+    let made = || {
+        json!({ "metadata": { "labels": { DESK_ID_LABEL: id } },
+                "spec": { "template": { "image": IMAGE, "resources": { "limits": { "cpu": "2000m", "memory": "4096Mi" } } },
+                          "providers": ["github"], "policy": policy(), "environment": { DESK_ID_ENV: id },
+                          "command": cmd, "restartPolicy": "SANDBOX_RESTART_POLICY_NEVER" } })
+    };
+    assert!(result_matches(&e, &made()));
+    let plants: Vec<(&str, Plant)> = vec![
+        (
+            "no command",
+            Box::new(|s| s["spec"]["command"] = Value::Null),
+        ),
+        (
+            "another argument",
+            Box::new(|s| s["spec"]["command"][1] = json!("[]")),
+        ),
+        (
+            "an extra argument",
+            Box::new(|s| {
+                s["spec"]["command"] = json!(["/usr/local/bin/ekka-desk-init", "{}", "x"])
+            }),
+        ),
+        (
+            "restart always",
+            Box::new(|s| s["spec"]["restartPolicy"] = json!("SANDBOX_RESTART_POLICY_ALWAYS")),
+        ),
+        (
+            "no restart policy",
+            Box::new(|s| s["spec"]["restartPolicy"] = Value::Null),
+        ),
+        (
+            "no id in the environment",
+            Box::new(|s| s["spec"]["environment"] = json!({})),
+        ),
+        (
+            "another id in the environment",
+            Box::new(|s| s["spec"]["environment"][DESK_ID_ENV] = json!("x")),
+        ),
+        (
+            "no id label",
+            Box::new(|s| s["metadata"]["labels"] = json!({})),
+        ),
+        (
+            "another id label",
+            Box::new(|s| s["metadata"]["labels"][DESK_ID_LABEL] = json!("x")),
+        ),
+    ];
+    for (why, plant) in plants {
+        let mut s = made();
+        plant(&mut s);
+        assert!(!result_matches(&e, &s), "{why}");
+    }
+    // Neither asked: the gateway's default command and restart stand, and the
+    // desk carries no ID anywhere.
+    let plain = Expected {
+        command: None,
+        desk_id: None,
+        ..e
+    };
+    let mut bare = made();
+    bare["spec"]["command"] = json!(["/bin/bash", "-l"]);
+    bare["spec"]["environment"] = json!({});
+    bare["metadata"]["labels"] = json!({});
+    assert!(
+        result_matches(&plain, &bare),
+        "the gateway's default command"
+    );
+    bare["spec"]
+        .as_object_mut()
+        .unwrap()
+        .remove("restartPolicy");
+    assert!(result_matches(&plain, &bare), "restart left unspecified");
+    let mut stray = bare.clone();
+    stray["spec"]["environment"][DESK_ID_ENV] = json!(id);
+    assert!(!result_matches(&plain, &stray), "an id nobody sent");
+    let mut stray = bare.clone();
+    stray["metadata"]["labels"][DESK_ID_LABEL] = json!(id);
+    assert!(!result_matches(&plain, &stray), "a label nobody sent");
+    bare["spec"]["restartPolicy"] = json!("SANDBOX_RESTART_POLICY_ALWAYS");
+    assert!(
+        !result_matches(&plain, &bare),
+        "a desk the gateway replaces"
+    );
 }

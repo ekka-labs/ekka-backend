@@ -654,6 +654,45 @@ async fn a_create_is_reissued_byte_for_byte() {
     assert_eq!(r.answer_of(&rid(1)).outcome, Outcome::Ready);
 }
 
+/// Recovery compares what a services create sends, as the first attempt
+/// does: re-issued after a lost reply, a desk the gateway made without its
+/// desk ID label settles `unknown`, never `ready`. Made as asked, `ready`.
+#[tokio::test]
+async fn a_recovered_services_create_is_compared_as_the_first_attempt_is() {
+    for (spoiled, want) in [(false, Outcome::Ready), (true, Outcome::Unknown)] {
+        let mut r = rig().await;
+        r.w.gw
+            .lock()
+            .unwrap()
+            .lose_reply
+            .insert("CreateSandbox".into());
+        if spoiled {
+            r.w.gw.lock().unwrap().rewrite_created = Some(|sb| {
+                sb.metadata
+                    .as_mut()
+                    .unwrap()
+                    .labels
+                    .remove(crate::driver::DESK_ID_LABEL);
+            });
+        }
+        let mut b = json!({ "name": "desk-s", "image":
+            "ghcr.io/example/desk@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "policy": crate::driver::tests::policy(), "providers": ["github"],
+            "resources": { "cpu_millicores": 2000, "memory_mib": 4096 } });
+        for (k, v) in crate::driver::tests::services_body().as_object().unwrap() {
+            b[k] = v.clone();
+        }
+        let body = serde_json::to_vec(&b).unwrap();
+        let t = signed(1, "write", Some((&body, crate::driver::tests::grant())));
+        let a = r.call(Operation::Create, "", 1, &body, &t).await;
+        assert_eq!(a.outcome, Outcome::Running, "{a:?}");
+        r.w.gw.lock().unwrap().lose_reply.clear();
+        r.restart();
+        r.status("desk-s", 2).await;
+        assert_eq!(r.answer_of(&rid(1)).outcome, want, "spoiled: {spoiled}");
+    }
+}
+
 /// A delete notes the desk's backend id BEFORE it is sent, so after its
 /// reply is lost the re-issue still releases it with the id that is gone.
 #[tokio::test]
