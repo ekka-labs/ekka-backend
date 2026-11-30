@@ -196,6 +196,9 @@ published 2 "" "a list line with no reason stops the guard" "$M" "ID"
 published 2 "" "a list line that is not an id stops the guard" "$M" "main merged before the list existed"
 published 2 "" "an id that is not a commit here stops the guard" "$M" "0123456789abcdef0123456789abcdef01234567 not here"
 published 2 "" "a change that names its own commit stops the guard" "$M" "$R" before
+# A pull request into another branch: the listed commit is on that branch, but main (the baseline CI passes for
+# every pull request) is the earlier commit, so it is refused.
+published 2 "" "a commit only on a pull request's target branch, not on main, stops the guard" "$M" "$R" before
 published 2 "" "a default branch that cannot be read stops the guard" "$M" "$R" no-such-branch
 published 2 "Acmecorp" "in CI, a default branch given by name stops the guard" "$M" "$R" HEAD ci
 published 0 "Acmecorp" "in CI, the exact id of the default branch passes" "$M" "$R" ID ci
