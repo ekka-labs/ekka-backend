@@ -31,7 +31,7 @@ pub(crate) mod provider_connect;
 
 use openshell_proto::openshell::sandbox::v1::SandboxPolicy;
 use openshell_proto::openshell::v1::{
-    CreateSandboxRequest, Sandbox, SandboxPhase, SandboxSpec, SandboxTemplate,
+    CreateSandboxRequest, Sandbox, SandboxPhase, SandboxRestartPolicy, SandboxSpec, SandboxTemplate,
 };
 use serde_json::Value;
 
@@ -50,6 +50,8 @@ use crate::token::Admitted;
 /// operation that made it. The Enclave reads both.
 pub const DESK_LABEL: &str = "ekka.ai/desk";
 pub const OPERATION_LABEL: &str = "ekka.ai/operation";
+/// The desk's EKKA ID, as the Enclave minted it at create.
+pub const DESK_ID_LABEL: &str = "ekka.ai/desk-id";
 /// The annotation the Enclave's auto-registration reads as the desk's
 /// REQUIRED providers.
 pub const PROVIDERS_ANNOTATION: &str = "ekka.ai/desk-providers";
@@ -770,11 +772,16 @@ impl Backend {
         policy: SandboxPolicy,
         request_id: &str,
     ) -> CreateSandboxRequest {
-        let environment = body
+        let mut environment: std::collections::HashMap<String, String> = body
             .environment
             .iter()
             .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
             .collect();
+        // The desk's EKKA ID, the one thing a desk is told about itself: its programs (a status reporter, for
+        // example) join their records to EKKA's by it.
+        if let Some(id) = &body.desk_id {
+            environment.insert(enforce::DESK_ID_ENV.to_string(), id.clone());
+        }
         CreateSandboxRequest {
             name: body.name.clone(),
             spec: Some(SandboxSpec {
@@ -787,6 +794,18 @@ impl Backend {
                 policy: Some(policy),
                 providers: body.providers.clone(),
                 environment,
+                // Declared services: ekka-desk-init is the main program, OpenShell never replaces the desk
+                // No services: exactly as before.
+                command: body
+                    .services
+                    .as_ref()
+                    .map(|s| s.main_command())
+                    .unwrap_or_default(),
+                restart_policy: if body.services.is_some() {
+                    SandboxRestartPolicy::Never as i32
+                } else {
+                    0
+                },
                 ..Default::default()
             }),
             labels: [
@@ -794,6 +813,11 @@ impl Backend {
                 (OPERATION_LABEL.to_string(), request_id.to_string()),
             ]
             .into_iter()
+            .chain(
+                body.desk_id
+                    .iter()
+                    .map(|id| (DESK_ID_LABEL.to_string(), id.clone())),
+            )
             .collect(),
             // The agent's required providers are the ones the desk is made
             // with: auto-registration reads this.

@@ -54,6 +54,26 @@ pub(crate) struct CreateBody {
     /// refuses a create without one.
     #[serde(default)]
     pub resources: Option<crate::resources::Resources>,
+    /// Programs the desk starts with and keeps running.
+    #[serde(default)]
+    pub services: Option<crate::services::Services>,
+    /// The desk's EKKA ID, minted by the Enclave at create: a lowercase UUID. The adapter puts it in the desk as
+    /// `EKKA_DESK_ID` and on the `ekka.ai/desk-id` label; the caller's environment may never set it.
+    #[serde(default)]
+    pub desk_id: Option<String>,
+}
+
+/// The variable a desk reads its EKKA ID from. Set by the adapter from `desk_id`, never by a caller.
+pub(crate) const DESK_ID_ENV: &str = "EKKA_DESK_ID";
+
+/// A desk ID: a lowercase UUID, 8-4-4-4-12 hex digits.
+pub(crate) fn desk_id(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 36
+        && b.iter().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => *c == b'-',
+            _ => c.is_ascii_digit() || (b'a'..=b'f').contains(c),
+        })
 }
 
 /// A policy change's body: the contract's `policy_set_body`. Its fields are
@@ -117,6 +137,15 @@ pub(crate) fn create(g: &DeskConstraints, b: &CreateBody) -> Result<Value, Code>
         if !g.providers.contains(p) {
             return Err(Code::ConstraintProviders);
         }
+    }
+    if let Some(s) = &b.services {
+        s.check().map_err(|_| Code::RequestInvalid)?;
+    }
+    if b.desk_id.as_deref().is_some_and(|d| !desk_id(d)) {
+        return Err(Code::RequestInvalid);
+    }
+    if b.environment.contains_key(DESK_ID_ENV) {
+        return Err(Code::FieldNotAllowed);
     }
     for (k, v) in &b.environment {
         if !v.is_string() {

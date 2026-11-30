@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use ekka_backend_fakegw::faults::Planted;
 use ekka_backend_fakegw::{fake_enclave, fake_gateway, fake_issuer};
 
-use super::Backend;
+use super::{Backend, DESK_ID_LABEL};
 use crate::answer::{Answer, Code, Outcome as AnswerOutcome};
 use crate::claims::Claims;
 use crate::digest_cmd::policy_digest;
@@ -728,5 +728,103 @@ async fn a_limited_start_of_a_desk_that_is_not_there_is_desk_not_found() {
             .iter()
             .any(|c| c.contains("Start")),
         "nothing was sent"
+    );
+}
+
+#[test]
+fn a_create_with_services_makes_init_the_main_program_and_never_replaces_the_desk() {
+    let body = create_body(json!({ "services": { "version": 1, "services": [
+        { "name": "recorder", "command": ["/usr/local/bin/rec"], "restart": "on-failure" } ] } }));
+    let req = Backend::create_request(
+        &body,
+        Default::default(),
+        "00000000-0000-5000-8000-000000000001",
+    );
+    let spec = req.spec.expect("spec");
+    assert_eq!(
+        spec.command.first().map(String::as_str),
+        Some(crate::services::INIT_PATH)
+    );
+    assert_eq!(spec.command.len(), 2, "init and exactly one argument");
+    assert_eq!(
+        spec.restart_policy,
+        openshell_proto::openshell::v1::SandboxRestartPolicy::Never as i32
+    );
+}
+
+#[test]
+fn a_create_without_services_is_exactly_as_before() {
+    let req = Backend::create_request(
+        &create_body(json!({})),
+        Default::default(),
+        "00000000-0000-5000-8000-000000000002",
+    );
+    let spec = req.spec.expect("spec");
+    assert!(spec.command.is_empty());
+    assert_eq!(spec.restart_policy, 0);
+}
+
+#[test]
+fn a_bad_service_list_is_refused_before_the_backend_is_called() {
+    let body = create_body(json!({ "services": { "version": 1, "services": [
+        { "name": "recorder", "command": ["rec"], "restart": "on-failure" } ] } }));
+    assert_eq!(
+        crate::enforce::create(&crate::enforce::grant(Some(&grant())).unwrap(), &body).err(),
+        Some(Code::RequestInvalid)
+    );
+}
+
+#[test]
+fn the_desk_id_reaches_the_desk_as_ekka_desk_id_and_as_a_label() {
+    let id = "3f2b8c1e-9a4d-4e6f-8b2a-1c3d5e7f9a0b";
+    let req = Backend::create_request(
+        &create_body(json!({ "desk_id": id })),
+        Default::default(),
+        "00000000-0000-5000-8000-000000000003",
+    );
+    assert_eq!(req.labels.get(DESK_ID_LABEL).map(String::as_str), Some(id));
+    let spec = req.spec.expect("spec");
+    assert_eq!(
+        spec.environment.get("EKKA_DESK_ID").map(String::as_str),
+        Some(id)
+    );
+}
+
+#[test]
+fn no_desk_id_sets_nothing() {
+    let req = Backend::create_request(
+        &create_body(json!({})),
+        Default::default(),
+        "00000000-0000-5000-8000-000000000004",
+    );
+    assert!(!req.labels.contains_key(DESK_ID_LABEL));
+    assert!(!req
+        .spec
+        .expect("spec")
+        .environment
+        .contains_key("EKKA_DESK_ID"));
+}
+
+#[test]
+fn a_bad_desk_id_or_a_caller_set_ekka_desk_id_is_refused() {
+    let g = crate::enforce::grant(Some(&grant())).unwrap();
+    for bad in [
+        "not-a-uuid",
+        "3F2B8C1E-9A4D-4E6F-8B2A-1C3D5E7F9A0B",
+        "3f2b8c1e9a4d4e6f8b2a1c3d5e7f9a0b",
+    ] {
+        assert_eq!(
+            crate::enforce::create(&g, &create_body(json!({ "desk_id": bad }))).err(),
+            Some(Code::RequestInvalid),
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        crate::enforce::create(
+            &g,
+            &create_body(json!({ "environment": { "EKKA_DESK_ID": "x" } }))
+        )
+        .err(),
+        Some(Code::FieldNotAllowed)
     );
 }

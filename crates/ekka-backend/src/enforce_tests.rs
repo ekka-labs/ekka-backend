@@ -229,19 +229,25 @@ fn each_planted_create_is_refused_by_the_limit_it_breaks() {
             json!({ "keep_alive": false }),
             false,
         ),
-        // Contracts 0.90.0 lets a create carry the desk's services and its EKKA
-        // ID. This adapter does not start services or set the ID yet, so it
-        // refuses both rather than make a desk without them.
+        // Contracts 0.90.0: a create may carry the desk's services; a list
+        // ekka-desk-init would refuse is refused here first, whole.
         (
-            "services (contracts 0.90.0, not yet started by this adapter)",
-            Code::FieldNotAllowed,
-            json!({ "services": { "version": 1, "services": [{ "name": "web", "command": ["/usr/bin/true"], "restart": "always" }] } }),
+            "a service whose program is not an absolute path",
+            Code::RequestInvalid,
+            json!({ "services": { "version": 1, "services": [{ "name": "web", "command": ["true"], "restart": "always" }] } }),
+            false,
+        ),
+        // The desk's EKKA ID: a lowercase UUID only, and never set by the caller's environment.
+        (
+            "a desk_id that is not a lowercase UUID",
+            Code::RequestInvalid,
+            json!({ "desk_id": "0B7C9A52-3F1E-4D6A-9C2B-8E5F4A1D7C03" }),
             false,
         ),
         (
-            "a desk_id (contracts 0.90.0, not yet set by this adapter)",
+            "an environment that sets EKKA_DESK_ID",
             Code::FieldNotAllowed,
-            json!({ "desk_id": "0b7c9a52-3f1e-4d6a-9c2b-8e5f4a1d7c03" }),
+            json!({ "environment": { "EKKA_DESK_ID": "0b7c9a52-3f1e-4d6a-9c2b-8e5f4a1d7c03" } }),
             false,
         ),
     ];
