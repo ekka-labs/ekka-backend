@@ -107,6 +107,9 @@ jobs:
       - run: bash ci/public-words.sh --commits "$PWD"
         env:
           PUBLIC_WORDS_PRIVATE: ${{ secrets.PUBLIC_WORDS_PRIVATE }}
+          # The default branch before this change, by exact id: a commit named in
+          # ci/public-words-published-commits.txt must already be there.
+          PUBLIC_WORDS_MAIN: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
 
   deny:
     runs-on: ubuntu-latest
