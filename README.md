@@ -15,7 +15,7 @@ vendored under [`vendor/contracts/`](vendor/contracts/).
 
 ```bash
 $ ekka-backend --version
-ekka-backend 0.1.8 (contract ekka.backend.v1)
+ekka-backend 0.1.9 (contract ekka.backend.v1)
 $ ekka-backend serve --config /etc/ekka-backend/config.json
 ```
 
