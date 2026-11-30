@@ -316,11 +316,16 @@ container's CPU quota and memory limit, and refuses a request, so none is
 sent. A create answers `ready` only when the desk backend's own record of the
 desk carries exactly that limit and nothing beside it; else `unknown`. Each
 ready answer that reads a desk back carries the limit it read, as `resources`.
-A desk made before limits were required holds none, and reads as it always
-did: `status` and a `start` answer `ready` with no `resources`, and a create an
-older adapter recorded without a limit settles as before. Such a desk gets a
-limit when it is recreated. A desk that holds a limit the contract cannot
-state is never answered `ready`: its `status` and a `start` answer `unknown`. The limit is read back with exact arithmetic, in any spelling
+A `start` under a grant with `resources` (every grant a create needs, and so
+every desk server's) reads the desk first: a desk with no limit, or with one
+above the grant's, is refused `CONSTRAINT_RESOURCES` before anything is sent,
+and the start answers `ready` only when the desk still holds a limit inside the
+grant. Only under a grant with no `resources` does a desk made before limits
+were required start as it always did; its `status` answers `ready` with no
+`resources`, and a create an older adapter recorded without a limit settles as
+before. Such a desk gets a limit when it is recreated. A desk that holds a limit
+the contract cannot state is never answered `ready`: its `status` and a `start`
+answer `unknown`, or `CONSTRAINT_RESOURCES` under a grant with `resources`. The limit is read back with exact arithmetic, in any spelling
 NVIDIA OpenShell reads the same way (`2`, `2000m` or `1.5000` CPUs; `4Gi`,
 `1.5Gi`, `4096Mi`, `4194304Ki`, the bytes, or a decimal unit that comes to
 whole MiB). Both values are JSON integers: `2000.0` is refused, in a create

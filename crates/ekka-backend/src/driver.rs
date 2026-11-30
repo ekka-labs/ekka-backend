@@ -1018,11 +1018,37 @@ impl Backend {
             Ok(b) => b,
             Err(answer) => return answer,
         };
+        // Under a grant with a CPU and memory limit (a server's, and every grant a create needs), a desk is started
+        // only while it holds a limit inside that grant: one that lost its limit, or holds a larger one, is refused
+        // before anything is sent or claimed. Only a grant with no limit starts a desk made before limits.
+        if start {
+            if let Some(ceiling) = Self::start_ceiling(a) {
+                match self.gateway.sandbox(&bearer, name).await {
+                    Ok(Some(sb)) if !Self::held_within(&sb, &ceiling) => {
+                        return Answer::refused(Code::ConstraintResources);
+                    }
+                    Ok(_) => {}
+                    Err(e) => return self.read_failed(&e),
+                }
+            }
+        }
         if let Err(answer) = self.claim(a, name).await {
             return answer;
         }
         self.stop_or_start_send(a, &bearer, name, start, Some(notes))
             .await
+    }
+
+    /// The CPU and memory limit a start is held to: the write grant's, when it has one.
+    fn start_ceiling(a: &Admitted) -> Option<crate::resources::Ceiling> {
+        enforce::grant(a.verified().grant.as_ref())
+            .ok()
+            .and_then(|g| g.resources)
+    }
+
+    /// The desk holds exactly a limit this contract states, inside `ceiling`.
+    fn held_within(sb: &Sandbox, ceiling: &crate::resources::Ceiling) -> bool {
+        matches!(crate::resources::Held::of(sb), crate::resources::Held::Limit(r) if r.within(ceiling))
     }
 
     async fn stop_or_start_send(
@@ -1059,15 +1085,21 @@ impl Backend {
             })
             .await;
         // A start never readies a desk whose limit this contract cannot
-        // state. A desk made before limits were required holds none and
-        // starts as it always did.
+        // state. Under a grant with a limit, it readies only a desk that still
+        // holds one inside it; only under a grant with none does a desk made
+        // before limits were required start as it always did.
+        let ceiling = if start { Self::start_ceiling(a) } else { None };
         self.finish(
             a,
             name,
             read,
             |sb, _| {
                 phase_is(sb, want)
-                    && (!start || crate::resources::Held::of(sb) != crate::resources::Held::Other)
+                    && (!start
+                        || match &ceiling {
+                            Some(c) => Self::held_within(sb, c),
+                            None => crate::resources::Held::of(sb) != crate::resources::Held::Other,
+                        })
             },
             false,
             bearer,

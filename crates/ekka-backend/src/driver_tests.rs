@@ -72,6 +72,15 @@ pub(crate) fn then(n: u64) -> Admitted {
         .unwrap()
 }
 
+/// The `n`th operation under a grant with no CPU and memory limit (no create is allowed under one).
+pub(crate) fn then_unlimited(n: u64) -> Admitted {
+    let mut g = grant();
+    g.as_object_mut().unwrap().remove("resources");
+    Verified::for_tests_as(Some(g), &format!("00000000-0000-5000-8000-{n:012}"))
+        .admit()
+        .unwrap()
+}
+
 pub(crate) fn create_body(extra: Value) -> CreateBody {
     let mut b = json!({ "name": "code-desk", "image": IMAGE, "policy": policy(),
                         "providers": ["github"], "environment": { "TZ": "UTC" },
@@ -448,10 +457,13 @@ async fn a_stop_then_a_start_read_the_desk_back_each_time() {
         .all(|p| p["read_back"]["sandbox_id"] == FIRST_ID));
 }
 
-/// No flag day: a desk made before limits were required holds none, and it
-/// stops and starts ready as it always did, its answer with no `resources`.
-/// A desk that holds a limit this contract cannot state is never started
-/// ready: what it is held to cannot be told.
+/// Under a grant with a CPU and memory limit, a desk is started only while it
+/// holds a limit inside that grant: one that lost its limit, or holds a larger
+/// one, is refused CONSTRAINT_RESOURCES before anything is sent. Only under a
+/// grant with no limit does a desk made before limits were required start as
+/// it always did, its answer with no `resources`. A desk that holds a limit
+/// this contract cannot state is never started ready: what it is held to
+/// cannot be told.
 #[tokio::test]
 async fn a_desk_with_no_limit_starts_as_before_and_an_unreadable_one_never_does() {
     let held = |w: &World, r: Option<prost_types::Struct>| {
@@ -476,8 +488,42 @@ async fn a_desk_with_no_limit_starts_as_before_and_an_unreadable_one_never_does(
         w.b.stop_or_start(&then(1), "code-desk", false, &crate::driver::Noted)
             .await;
     assert_eq!(stopped.outcome, AnswerOutcome::Ready, "{stopped:?}");
-    let started =
+    let starts = |w: &World| {
+        w.gw.lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|c| c.contains("Start"))
+            .count()
+    };
+    let before = starts(&w);
+    let refused =
         w.b.stop_or_start(&then(2), "code-desk", true, &crate::driver::Noted)
+            .await;
+    assert_eq!(refused.outcome, AnswerOutcome::Refused, "{refused:?}");
+    assert_eq!(
+        refused.code,
+        Some(Code::ConstraintResources),
+        "a limited grant never starts a desk with none"
+    );
+    assert_eq!(starts(&w), before, "nothing was sent");
+    let larger = crate::resources::Resources {
+        cpu_millicores: 64000,
+        memory_mib: 4096,
+    };
+    held(&w, Some(larger.template()));
+    let refused =
+        w.b.stop_or_start(&then(3), "code-desk", true, &crate::driver::Noted)
+            .await;
+    assert_eq!(
+        refused.code,
+        Some(Code::ConstraintResources),
+        "a larger limit than the grant's: {refused:?}"
+    );
+    assert_eq!(starts(&w), before, "nothing was sent");
+    held(&w, None);
+    let started =
+        w.b.stop_or_start(&then_unlimited(4), "code-desk", true, &crate::driver::Noted)
             .await;
     assert_eq!(started.outcome, AnswerOutcome::Ready, "{started:?}");
     assert_eq!(started.desk.resources, None);
@@ -499,8 +545,12 @@ async fn a_desk_with_no_limit_starts_as_before_and_an_unreadable_one_never_does(
     held(&w, Some(odd));
     w.b.stop_or_start(&then(1), "code-desk", false, &crate::driver::Noted)
         .await;
-    let started =
+    let refused =
         w.b.stop_or_start(&then(2), "code-desk", true, &crate::driver::Noted)
+            .await;
+    assert_eq!(refused.code, Some(Code::ConstraintResources), "{refused:?}");
+    let started =
+        w.b.stop_or_start(&then_unlimited(3), "code-desk", true, &crate::driver::Noted)
             .await;
     assert_eq!(started.outcome, AnswerOutcome::Unknown, "{started:?}");
 }

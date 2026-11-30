@@ -136,18 +136,21 @@ async fn a_verified_call_reaches_its_operation_and_provider_material_is_required
         );
     }
     assert_eq!(n.load(Ordering::SeqCst), 5);
+    // A provider connect without the credentials header reaches its operation: a redelivery is answered from its
+    // record there, and a new one is refused CREDENTIAL_MISSING before its token is consumed (`ops.rs`; the
+    // conformance test a_redelivered_rotation_without_its_spent_credentials_gets_its_recorded_answer).
     assert_eq!(
         call(&p, "POST", "/v1/providers", &signed(b"{}"), b"{}").await,
-        Some((200, refused("CREDENTIAL_MISSING")))
+        Some((200, refused("NOT_AVAILABLE")))
     );
-    assert_eq!(n.load(Ordering::SeqCst), 5);
+    assert_eq!(n.load(Ordering::SeqCst), 6);
     let mut h = signed(b"{}");
     h.push((crate::provider_credentials::HEADER.into(), "e30=".into()));
     assert_eq!(
         call(&p, "POST", "/v1/providers", &h, b"{}").await,
         Some((200, refused("NOT_AVAILABLE")))
     );
-    assert_eq!(n.load(Ordering::SeqCst), 6);
+    assert_eq!(n.load(Ordering::SeqCst), 7);
 }
 
 /// grant_facts is verified like every call: a signed read reaches its
@@ -488,7 +491,8 @@ async fn provider_transport_never_bypasses_authorization_or_reaches_other_routes
     headers.push((crate::provider_credentials::HEADER.into(), "e30=".into()));
     assert_eq!(
         call(&p, "POST", "/v1/providers", &headers, b"{}").await,
-        Some((200, refused("CREDENTIAL_MISSING")))
+        Some((200, refused("REQUEST_INVALID"))),
+        "two credential headers"
     );
     let mut headers = signed(b"{}");
     headers
