@@ -217,7 +217,12 @@ every assertion, `ekka_gateway_id` (`gateway_id`) and `ekka_gate_token_id`
   pass exchanged for the call that found it, since its own Gate Token has
   usually expired. Each re-issue is logged (`operationReissued`) with the
   original operation id and its stored Gate Token id beside the current
-  call's Gate Token id.
+  call's Gate Token id. This is deliberate: what is re-issued is exactly the
+  change its own Gate Token admitted (the same request id and body, which the
+  desk backend admits at most once), and every pass Govern issues to the
+  adapter carries the same role, so the later call's pass lets nothing more
+  than the change already had. Govern records the pass under the later call;
+  the adapter's log joins the two.
 - **Logs.** A refusal is logged by HTTP status and Govern's `code` and
   `reason`, each only when it is one plain word.
 
@@ -383,6 +388,14 @@ Provider connections have separate recovery rules: a settled request replays its
 record, a live request remains `running`, and an unfinished request found after
 restart becomes `unknown`. Credentials are never persisted, so recovery never
 reissues a provider write. Stage a fresh credential for a new request.
+
+A provider write is judged against the provider's profile as read just before
+it, and read back with its profile right after: if the profile changed in
+between, the answer is `unknown`, never `ready`. NVIDIA OpenShell's provider
+write takes no precondition on the profile's version, so the credential has by
+then been written under the changed profile. Only the desk backend's
+administrators can change a profile; a connect answered `unknown` should be
+checked before the credential is relied on.
 
 A change still `running` is never finished by the adapter on its own. The next call for its desk, `status` or a change, takes each one first, oldest first (`recover.rs`). A change whose first attempt is still running in the adapter is never taken.
 
