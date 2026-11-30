@@ -10,3 +10,5 @@ pub mod fake_govern;
 pub mod fake_issuer;
 pub mod faults;
 pub mod sandboxes;
+
+pub mod provider_writes;
