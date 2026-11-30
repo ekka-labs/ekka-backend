@@ -196,9 +196,6 @@ published 2 "" "a list line with no reason stops the guard" "$M" "ID"
 published 2 "" "a list line that is not an id stops the guard" "$M" "main merged before the list existed"
 published 2 "" "an id that is not a commit here stops the guard" "$M" "0123456789abcdef0123456789abcdef01234567 not here"
 published 2 "" "a change that names its own commit stops the guard" "$M" "$R" before
-# A pull request into another branch: the listed commit is on that branch, but main (the baseline CI passes for
-# every pull request) is the earlier commit, so it is refused.
-published 2 "" "a commit only on a pull request's target branch, not on main, stops the guard" "$M" "$R" before
 published 2 "" "a default branch that cannot be read stops the guard" "$M" "$R" no-such-branch
 published 2 "Acmecorp" "in CI, a default branch given by name stops the guard" "$M" "$R" HEAD ci
 published 0 "Acmecorp" "in CI, the exact id of the default branch passes" "$M" "$R" ID ci
@@ -210,6 +207,33 @@ s=$(mktemp -d); git clone -q --depth 1 "file://$d" "$s/c" 2>/dev/null
 env -u GITHUB_ACTIONS PUBLIC_WORDS_PRIVATE="" bash "$GUARD" --commits "$s/c" >/dev/null 2>&1; rc=$?
 rm -rf "$d" "$s"
 if [ "$rc" -eq 2 ]; then echo "ok    a shallow checkout stops the commit check"; else echo "FAIL  a shallow checkout stops the commit check: exit $rc, wanted 2"; fails=$((fails + 1)); fi
+
+# The baseline CI passes: ci/public-words-baseline.sh. main and a pull request's target branch are different
+# commits, and a tag shares main's name.
+BASE="$(cd "$(dirname "$0")" && pwd)/public-words-baseline.sh"
+baseline() {  # baseline <name> <want: main|before|none> <event> [before, or nomain to delete the fetched main]
+  local name=$1 want=$2 event=$3 before=${4:-} d got exp rc
+  d=$(fresh)
+  git -C "$d" -c user.name=EKKA -c user.email=ops@example.com commit -q -m "Verify the gate token"
+  git -C "$d" update-ref refs/remotes/origin/main HEAD
+  git -C "$d" -c user.name=EKKA -c user.email=ops@example.com commit -q --allow-empty -m "Only on the release branch"
+  git -C "$d" update-ref refs/remotes/origin/release HEAD
+  git -C "$d" tag main HEAD
+  case $want in
+    main) exp=$(git -C "$d" rev-parse refs/remotes/origin/main) ;;
+    before) exp=$before ;;
+    none) exp="" ;;
+  esac
+  if [ "$before" = nomain ]; then git -C "$d" update-ref -d refs/remotes/origin/main; before=; fi
+  got=$(EVENT=$event BEFORE=$before bash "$BASE" "$d" 2>/dev/null); rc=$?
+  rm -rf "$d"
+  if [ "$got" = "$exp" ] && { [ -n "$exp" ] || [ "$rc" -ne 0 ]; }; then echo "ok    $name"; else echo "FAIL  $name: got '$got' rc $rc"; fails=$((fails + 1)); fi
+}
+baseline "a pull request into another branch is checked against main, not its target" main pull_request
+baseline "a pull request with no fetched main gets no baseline, even with a tag named main" none pull_request nomain
+baseline "a push is checked against main's previous tip" before push 0123456789abcdef0123456789abcdef01234567
+baseline "a push with no previous tip gets no baseline" none push ""
+baseline "an unknown event gets no baseline" none workflow_dispatch
 
 if [ "$fails" -gt 0 ]; then echo "public-words.test: $fails case(s) failed"; exit 1; fi
 echo "public-words.test: all cases passed"
