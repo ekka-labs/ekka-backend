@@ -33,6 +33,18 @@ itself on a squash merge: " (#<number>)" once, at the very end of the first
 line. It is taken off that line before the line is read; anywhere else a
 number after # is a ticket number and fails.
 
+A commit already on the default branch cannot be reworded: the branch refuses
+a force push, and its message is already public. Such a commit is named, by
+its full 40-character id and a reason, in ci/public-words-published-commits.txt
+under the repository root. A named commit is excused from the ticket-number
+rule alone; every other rule, the co-author rule and the private names still
+apply to it. A named commit must already be on the default branch before the
+change being checked: in CI, PUBLIC_WORDS_MAIN is that commit's exact id (a pull
+request's base, a push's previous tip), so neither can name its own commit;
+outside CI it defaults to refs/remotes/origin/main. A line that is not a full id
+and a reason, an id that is not a commit or not on that branch, or a branch that
+cannot be read stops the guard with exit 2, and so does a shallow checkout.
+
 Names that must not appear here cannot be listed here either, since that would
 publish them: they come from the environment, one regular expression per line
 in PUBLIC_WORDS_PRIVATE, which CI sets from a repository secret. A hit on one
@@ -53,6 +65,7 @@ import re
 import subprocess
 import sys
 
+TICKET_NUMBER = r"(^|[^&\w/])#[0-9]+\b"
 A = [
     r"ekka-ai/",
     r"@ekka-ai\b",
@@ -69,7 +82,7 @@ A = [
     r"(?i)\brule [0-9]+\b",
     # A ticket number, any number of digits (an HTML entity such as &#38; is not one), and a reference into
     # another repository (owner/repo#12).
-    r"(^|[^&\w/])#[0-9]+\b",
+    TICKET_NUMBER,
     r"\b[\w.-]+/[\w.-]+#[0-9]+\b",
     r"(?i)\bported from\b",
     r"(?i)\bco-authored-by\b",
@@ -86,6 +99,8 @@ OWN_TRAILER = re.compile(r"(?i)^co-authored-by:\s*EKKA <328120463\+ekka-ops\[bot
 # In a commit message the line rule above decides about a co-author line; a sentence that only names the rule is not
 # one, so the word rule for it is left to the files.
 A_COMMITS = [p for p in A if p != r"(?i)\bco-authored-by\b"]
+# A commit named in PUBLISHED is excused from the ticket-number rule alone.
+A_NAMED = [p for p in A_COMMITS if p != TICKET_NUMBER]
 # What GitHub appends to the first line of a squash-merged pull request: one space, (#<number>), end of line.
 SQUASH_SUFFIX = re.compile(r"(?<=\S) \(#[0-9]+\)$")
 B = [r"(?i)\bsandbox(es)?\b", r"(?i)\bgateways?\b", r"(?i)\bopenshell\b"]
@@ -163,21 +178,84 @@ def scan(lines, patterns, path, hits, show=True, desk_words=False):
                 break
 
 
+PUBLISHED = "ci/public-words-published-commits.txt"
+PUBLISHED_LINE = re.compile(r"^([0-9a-f]{40})\s+(\S.*)$")
+
+
+def published(root):
+    """The commits named in PUBLISHED, by full id; None when a line is not an id and a reason."""
+    try:
+        with open(os.path.join(root, PUBLISHED), encoding="utf-8") as f:
+            lines = f.read().split("\n")
+    except FileNotFoundError:
+        return set()
+    ids = set()
+    for n, line in enumerate(lines, 1):
+        if not line.strip() or line.startswith("#"):
+            continue
+        m = PUBLISHED_LINE.match(line)
+        if not m:
+            print(f"public-words: {PUBLISHED}:{n} is not a full commit id and a reason", file=sys.stderr)
+            return None
+        ids.add(m.group(1))
+    if not ids:
+        return ids
+    # A listed commit must already be on the default branch BEFORE the change being checked: a pull request or a
+    # push whose later commit names an earlier one would otherwise exempt itself. CI passes that commit's exact id
+    # (the pull request's base, or the push's previous tip); a branch name is never trusted there, since a tag of
+    # the same name would win.
+    main = os.environ.get("PUBLIC_WORDS_MAIN", "")
+    if os.environ.get("GITHUB_ACTIONS") == "true" and not re.fullmatch(r"[0-9a-f]{40}", main):
+        print("public-words: PUBLIC_WORDS_MAIN must be the exact id of the default branch before this change "
+              "in CI", file=sys.stderr)
+        return None
+    main = main or "refs/remotes/origin/main"
+    if git(root, "rev-parse", "--verify", "--quiet", f"{main}^{{commit}}") is None:
+        print(f"public-words: the default branch before this change ({main}) cannot be read", file=sys.stderr)
+        return None
+    for i in sorted(ids):
+        if git(root, "cat-file", "-t", i) != "commit":
+            print(f"public-words: {PUBLISHED} names {i[:7]}, which is not a commit here", file=sys.stderr)
+            return None
+        if git(root, "merge-base", "--is-ancestor", i, main) is None:
+            print(f"public-words: {PUBLISHED} names {i[:7]}, which was not on the default branch before this "
+                  "change; only a commit already there can be named", file=sys.stderr)
+            return None
+    return ids
+
+
+def git(root, *args):
+    """git's output, stripped, or None when it fails."""
+    try:
+        r = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True)
+    except OSError:
+        return None
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
 def commits(root, private):
     """Every commit message reachable from HEAD, checked against group A and the private names."""
+    if git(root, "rev-parse", "--is-shallow-repository") != "false":
+        print("public-words: the checkout is shallow or unreadable, so older commit messages cannot be read; "
+              "check out the full history", file=sys.stderr)
+        return 2
+    named = published(root)
+    if named is None:
+        return 2
     try:
-        log = subprocess.run(["git", "log", "--format=%x00%h%n%B"], cwd=root, capture_output=True, text=True,
+        log = subprocess.run(["git", "log", "--format=%x00%H%n%B"], cwd=root, capture_output=True, text=True,
                              check=True).stdout
     except (OSError, subprocess.CalledProcessError):
         print("public-words: no commits to read", file=sys.stderr)
         return 2
     hits = []
     for entry in log.split("\x00")[1:]:
-        sha, _, body = entry.partition("\n")
+        full, _, body = entry.partition("\n")
+        sha = full[:7]
         lines = body.split("\n")
         lines[0] = SQUASH_SUFFIX.sub("", lines[0], count=1)
         lines = [line for line in lines if not OWN_TRAILER.match(line)]
-        scan(lines, A_COMMITS + [TRAILER], f"commit {sha}", hits)
+        scan(lines, (A_NAMED if full in named else A_COMMITS) + [TRAILER], f"commit {sha}", hits)
         scan(lines, private, f"commit {sha}", hits, show=False)
     for h in hits:
         print(f"public-words: {h}")

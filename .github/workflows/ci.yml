@@ -104,9 +104,18 @@ jobs:
       - run: bash ci/public-words.sh "$PWD"
         env:
           PUBLIC_WORDS_PRIVATE: ${{ secrets.PUBLIC_WORDS_PRIVATE }}
-      - run: bash ci/public-words.sh --commits "$PWD"
+      - name: Commit messages
+        # A commit named in ci/public-words-published-commits.txt must already be on main before this change,
+        # given by exact id. A push: main's previous tip. A pull request, into main or any other branch: main as
+        # fetched, by its full ref name, which no tag can shadow.
+        run: |
+          PUBLIC_WORDS_MAIN=$(bash ci/public-words-baseline.sh "$PWD") || PUBLIC_WORDS_MAIN=
+          export PUBLIC_WORDS_MAIN
+          bash ci/public-words.sh --commits "$PWD"
         env:
           PUBLIC_WORDS_PRIVATE: ${{ secrets.PUBLIC_WORDS_PRIVATE }}
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
 
   deny:
     runs-on: ubuntu-latest
