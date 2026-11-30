@@ -192,7 +192,7 @@ impl Backend {
         notes.sent();
         if let Err(e) = result {
             if e == GatewayError::Unauthenticated {
-                self.tokens.rejected();
+                self.signin.rejected();
             }
             return match e {
                 GatewayError::Unauthenticated | GatewayError::PermissionDenied => {

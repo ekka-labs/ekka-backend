@@ -41,9 +41,9 @@ pub(crate) fn enforced(profile: &ProviderProfile) -> bool {
 impl Backend {
     pub(crate) async fn provider_info(&self, a: &Admitted, name: &str) -> Answer {
         let refuse = Answer::refused;
-        let bearer = match self.tokens.bearer(a.verified().credential.expose()).await {
+        let bearer = match self.bearer(a).await {
             Ok(b) => b,
-            Err(_) => return refuse(Code::BackendUnavailable),
+            Err(answer) => return answer,
         };
         let existing = match self.gateway.provider(&bearer, name).await {
             Ok(p) => p,

@@ -174,7 +174,7 @@ impl Backend {
     /// admitted, so no pass is ever asked for a call that was not. A read-back
     /// or a recovery runs inside the CURRENT call and carries its credential
     /// and Gate Token (`recover.rs`).
-    async fn bearer(&self, a: &Admitted) -> Result<Bearer, Answer> {
+    pub(crate) async fn bearer(&self, a: &Admitted) -> Result<Bearer, Answer> {
         let credential = &a.verified().credential;
         match &self.signin {
             SignIn::ClientCredentials(tokens) => {
