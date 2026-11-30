@@ -1077,7 +1077,12 @@ impl Backend {
                 if let StartRule::Within(ceiling) = Self::start_rule(a) {
                     let held = match self.gateway.sandbox(bearer, name).await {
                         Ok(Some(sb)) => Self::held_within(&sb, &ceiling),
-                        Ok(None) => false,
+                        Ok(None) => {
+                            if notes.reissue() {
+                                return Answer::running(&a.verified().request_id);
+                            }
+                            return self.refuse_claimed(a, name, Code::DeskNotFound).await;
+                        }
                         Err(e) => {
                             let code = self.read_refusal(&e);
                             if notes.reissue() {

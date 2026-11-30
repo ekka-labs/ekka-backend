@@ -710,3 +710,23 @@ fn methods_params(w: &World, method: &str) -> Vec<Value> {
         .map(|(_, p)| p)
         .collect()
 }
+
+/// A start under a limited grant for a desk the desk backend does not have is refused DESK_NOT_FOUND, its claim
+/// released, and nothing is sent.
+#[tokio::test]
+async fn a_limited_start_of_a_desk_that_is_not_there_is_desk_not_found() {
+    let w = world().await;
+    let a =
+        w.b.stop_or_start(&then(1), "no-such-desk", true, &crate::driver::Noted)
+            .await;
+    assert_eq!(a.code, Some(Code::DeskNotFound), "{a:?}");
+    assert!(
+        !w.gw
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .any(|c| c.contains("Start")),
+        "nothing was sent"
+    );
+}
