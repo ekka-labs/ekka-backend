@@ -1,0 +1,75 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://schemas.ekka.ai/backend/desk-memory.v1.schema.json",
+  "title": "DeskMemory",
+  "description": "One read of a desk workload's cgroup. Each figure has either its kernel value or an explicit reason in unavailable.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["backend_id", "runtime_name", "read_at"],
+  "properties": {
+    "backend_id": { "$ref": "./backend-v1.schema.json#/$defs/uuid" },
+    "runtime_name": { "$ref": "./backend-v1.schema.json#/$defs/name" },
+    "container_id": { "$ref": "#/$defs/container_id" },
+    "read_at": {
+      "type": "string", "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
+    },
+    "current_bytes": { "$ref": "#/$defs/counter" },
+    "peak_bytes": { "$ref": "#/$defs/counter" },
+    "limit_bytes": { "oneOf": [{ "$ref": "#/$defs/counter" }, { "const": "max" }] },
+    "pressure": {
+      "type": "object", "additionalProperties": false, "required": ["some", "full"],
+      "properties": { "some": { "$ref": "#/$defs/psi" }, "full": { "$ref": "#/$defs/psi" } }
+    },
+    "cpu_usage_usec": { "$ref": "#/$defs/counter" },
+    "cpu_max": {
+      "type": "object", "additionalProperties": false, "required": ["quota_usec", "period_usec"],
+      "properties": {
+        "quota_usec": { "oneOf": [{ "$ref": "#/$defs/positive_counter" }, { "const": "max" }] },
+        "period_usec": { "$ref": "#/$defs/positive_counter" }
+      }
+    },
+    "unavailable": {
+      "type": "object", "minProperties": 1,
+      "propertyNames": { "enum": ["current_bytes", "peak_bytes", "limit_bytes", "pressure", "cpu_usage_usec", "cpu_max"] }
+    }
+  },
+  "allOf": [
+    { "oneOf": [{ "required": ["current_bytes"] }, { "required": ["unavailable"], "properties": { "unavailable": { "required": ["current_bytes"] } } }] },
+    { "oneOf": [{ "required": ["peak_bytes"] }, { "required": ["unavailable"], "properties": { "unavailable": { "required": ["peak_bytes"] } } }] },
+    { "oneOf": [{ "required": ["limit_bytes"] }, { "required": ["unavailable"], "properties": { "unavailable": { "required": ["limit_bytes"] } } }] },
+    { "oneOf": [{ "required": ["pressure"] }, { "required": ["unavailable"], "properties": { "unavailable": { "required": ["pressure"] } } }] },
+    { "oneOf": [{ "required": ["cpu_usage_usec"] }, { "required": ["unavailable"], "properties": { "unavailable": { "required": ["cpu_usage_usec"] } } }] },
+    { "oneOf": [{ "required": ["cpu_max"] }, { "required": ["unavailable"], "properties": { "unavailable": { "required": ["cpu_max"] } } }] }
+  ],
+  "if": { "required": ["container_id"] },
+  "then": {
+    "properties": { "unavailable": { "additionalProperties": { "enum": ["read_denied", "metric_missing"] } } }
+  },
+  "else": {
+    "required": ["unavailable"],
+    "properties": {
+      "unavailable": {
+        "required": ["current_bytes", "peak_bytes", "limit_bytes", "pressure", "cpu_usage_usec", "cpu_max"],
+        "oneOf": [
+          { "additionalProperties": { "const": "container_not_matched" } },
+          { "additionalProperties": { "const": "container_replaced" } },
+          { "additionalProperties": { "const": "read_denied" } }
+        ]
+      }
+    }
+  },
+  "$defs": {
+    "container_id": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}$" },
+    "counter": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+    "positive_counter": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+    "percent": { "type": "number", "minimum": 0, "maximum": 100 },
+    "psi": {
+      "type": "object", "additionalProperties": false, "required": ["avg10", "avg60", "avg300", "total_usec"],
+      "properties": {
+        "avg10": { "$ref": "#/$defs/percent" }, "avg60": { "$ref": "#/$defs/percent" },
+        "avg300": { "$ref": "#/$defs/percent" }, "total_usec": { "$ref": "#/$defs/counter" }
+      }
+    }
+  }
+}

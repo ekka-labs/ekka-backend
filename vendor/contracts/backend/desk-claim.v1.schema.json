@@ -2,7 +2,7 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://schemas.ekka.ai/backend/desk-claim.v1.schema.json",
   "title": "DeskClaim",
-  "description": "How the backend adapter claims a desk on the Enclave before a change, and releases it after. JSON-RPC 2.0 over the Enclave's narrow backend-link socket in the shared socket folder, which carries exactly these three methods and nothing else. A claim takes the SAME lock a job's admission takes, created new, so a governed change and a job never run on one desk at once: the loser is refused DESK_BUSY naming the winner. Only the holder releases. A change that is `ready` or `refused` frees the desk; `unknown` keeps it held, marked, across restarts, until the adapter reconciles it or an operator releases it after reading the desk. Each call is one request object; a refusal is a JSON-RPC error whose message starts with one of `refusal_code` and a colon. Unknown fields are refused.",
+  "description": "How the backend adapter claims a desk on the Enclave before a change, and releases it after. JSON-RPC 2.0 over the Enclave's narrow backend-link socket in the shared socket folder, which carries exactly the listed methods and nothing else. A claim takes the SAME lock a job's admission takes, created new, so a governed change and a job never run on one desk at once: the loser is refused DESK_BUSY naming the winner. Only the holder releases. A change that is `ready` or `refused` frees the desk; `unknown` keeps it held, marked, across restarts, until the adapter reconciles it or an operator releases it after reading the desk. Each call is one request object; a refusal is a JSON-RPC error whose message starts with one of `refusal_code` and a colon. Unknown fields are refused.",
   "oneOf": [
     {
       "$ref": "#/$defs/claim_request"
@@ -12,6 +12,9 @@
     },
     {
       "$ref": "#/$defs/locks_request"
+    },
+    {
+      "$ref": "#/$defs/memory_request"
     }
   ],
   "$defs": {
@@ -372,6 +375,50 @@
           }
         }
       }
+    },
+    "memory_request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "jsonrpc",
+        "id",
+        "method",
+        "params"
+      ],
+      "properties": {
+        "jsonrpc": {
+          "$ref": "#/$defs/jsonrpc"
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "method": {
+          "const": "runner_desk_memory"
+        },
+        "params": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "desk",
+            "backend_id",
+            "container_id"
+          ],
+          "properties": {
+            "desk": {
+              "$ref": "#/$defs/desk"
+            },
+            "backend_id": {
+              "$ref": "./backend-v1.schema.json#/$defs/uuid"
+            },
+            "container_id": {
+              "$ref": "./desk-memory.v1.schema.json#/$defs/container_id"
+            }
+          }
+        }
+      }
+    },
+    "memory_result": {
+      "$ref": "./desk-memory.v1.schema.json"
     }
   }
 }

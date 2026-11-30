@@ -1,0 +1,27 @@
+{
+  "config_version": 1,
+  "organization_id": "7c1e2a3b-4d5e-4f60-8a71-92b3c4d5e6f7",
+  "api_gate_instance": "enclave2f8e7d6cApi",
+  "govern_keys": [
+    {
+      "key_id": "govern-gate-token-v1",
+      "public_key_b64": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+    }
+  ],
+  "backend_gateway": {
+    "url": "https://127.0.0.1:8080",
+    "client_id": "ekka-desk-admin",
+    "workspace": "desks",
+    "issuer": "https://govern.example.com/oidc/orgs/7c1e2a3b-4d5e-4f60-8a71-92b3c4d5e6f7",
+    "ca_pem_path": "/private/var/db/ekka-dev/501/tls/ca.crt",
+    "signin": {
+      "mode": "ekka_desk_pass.v1",
+      "installation_id": "5d0c9b8a-7e6f-4a3b-9c2d-1e0f9a8b7c6d",
+      "gateway_id": "urn:ekka:desk-gateway:development:0b6f4a52-1c3d-4e5f-8a9b-0c1d2e3f4a5b",
+      "key_path": "/private/var/db/ekka-dev/501/backend/adapter-key.pem"
+    }
+  },
+  "deadline_seconds": 120,
+  "socket_path": "/private/var/db/ekka-dev/501/run/backend/backend.sock",
+  "state_dir": "/private/var/db/ekka-dev/501/backend"
+}

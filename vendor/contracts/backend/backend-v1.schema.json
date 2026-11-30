@@ -443,6 +443,73 @@
           "$ref": "#/$defs/resources",
           "description": "The desk's CPU and memory limit. Required: a desk is never created without one. Each value must be at most the limits' `resources` (`max_cpu_millicores`, `max_memory_mib`), and a grant without `resources` allows no create; either is refused CONSTRAINT_RESOURCES. The adapter sends it to the backend with the create and answers `ready` only when the backend's own record of the desk carries exactly this limit, else `unknown`."
         },
+        "services": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "version",
+            "services"
+          ],
+          "description": "Programs the desk starts with and keeps running. The adapter makes ekka-desk-init (in EKKA's desk base image, /usr/local/bin/ekka-desk-init) the desk's main program and passes it this list as ONE argument, never the environment or a file; it sets NVIDIA OpenShell's restart policy to never, because that replaces the whole desk, and init restarts only the service that stops. Leave out for a desk with no services: the desk is made exactly as before.",
+          "properties": {
+            "version": {
+              "const": 1
+            },
+            "services": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 8,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "name",
+                  "command",
+                  "restart"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9-]{0,39}$",
+                    "description": "A service name: 1 to 40 characters, lowercase letters, digits and '-', starting with a letter. ekka-desk-init applies the same rule."
+                  },
+                  "command": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 32,
+                    "items": [
+                      {
+                        "type": "string",
+                        "pattern": "^/",
+                        "minLength": 2,
+                        "maxLength": 1024
+                      }
+                    ],
+                    "additionalItems": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 1024
+                    },
+                    "description": "The program, by absolute path (no shell, no PATH lookup), then its arguments."
+                  },
+                  "restart": {
+                    "enum": [
+                      "always",
+                      "on-failure",
+                      "never"
+                    ],
+                    "description": "always: whenever it stops. on-failure: when it exits non-zero or is killed. never: not restarted. A restart waits 1 s, doubling to 60 s; back to 1 s after a service ran 60 s."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "desk_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+          "description": "The desk's EKKA ID, minted by the Enclave at each create (a desk made again gets a new one). The adapter puts it in the desk as the environment variable EKKA_DESK_ID and on the ekka.ai/desk-id label, so a program on the desk names the desk the way EKKA does. A caller's `environment` may never set EKKA_DESK_ID (FIELD_NOT_ALLOWED). Absent: the desk has no EKKA_DESK_ID."
+        },
         "repo": {
           "type": "string",
           "maxLength": 0,
@@ -628,6 +695,10 @@
         },
         "provider_info": {
           "$ref": "#/$defs/provider_info"
+        },
+        "memory": {
+          "$ref": "./desk-memory.v1.schema.json",
+          "description": "A read of the workload matched to this desk, on ready status only. Check the actual call with operation_result."
         }
       },
       "allOf": [
@@ -815,6 +886,11 @@
                   "required": [
                     "resources"
                   ]
+                },
+                {
+                  "required": [
+                    "memory"
+                  ]
                 }
               ]
             }
@@ -868,6 +944,9 @@
         ],
         "permit_expires_at": [
           "approval_mode"
+        ],
+        "memory": [
+          "backend_id"
         ]
       }
     },
@@ -1068,6 +1147,39 @@
         "configuration_digest": {
           "$ref": "#/$defs/digest",
           "description": "The existing provider configuration digest, or the proposed empty-config digest for a keyless or single-credential profile using its default credential name. A grant can therefore be prepared before the first credential is set. Values are REDACTED when computing it; this is never a credential-value digest. Absent when a multi-credential new provider needs an explicit configuration choice."
+        }
+      }
+    },
+    "operation_result": {
+      "description": "Validate the result with the operation from the actual call. This pair is local validation context. Only the result travels in the response.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "operation",
+        "result"
+      ],
+      "properties": {
+        "operation": {
+          "$ref": "#/$defs/operation"
+        },
+        "result": {
+          "$ref": "#/$defs/result"
+        }
+      },
+      "if": {
+        "properties": {
+          "result": {
+            "required": [
+              "memory"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "operation": {
+            "const": "status"
+          }
         }
       }
     }

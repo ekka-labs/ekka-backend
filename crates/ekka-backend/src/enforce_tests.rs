@@ -229,6 +229,21 @@ fn each_planted_create_is_refused_by_the_limit_it_breaks() {
             json!({ "keep_alive": false }),
             false,
         ),
+        // Contracts 0.90.0 lets a create carry the desk's services and its EKKA
+        // ID. This adapter does not start services or set the ID yet, so it
+        // refuses both rather than make a desk without them.
+        (
+            "services (contracts 0.90.0, not yet started by this adapter)",
+            Code::FieldNotAllowed,
+            json!({ "services": { "version": 1, "services": [{ "name": "web", "command": ["/usr/bin/true"], "restart": "always" }] } }),
+            false,
+        ),
+        (
+            "a desk_id (contracts 0.90.0, not yet set by this adapter)",
+            Code::FieldNotAllowed,
+            json!({ "desk_id": "0b7c9a52-3f1e-4d6a-9c2b-8e5f4a1d7c03" }),
+            false,
+        ),
     ];
     for (why, code, change, grant_lists_policy) in cases {
         let mut b = create_body(&policy());
