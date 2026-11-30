@@ -209,7 +209,7 @@ rm -rf "$d" "$s"
 if [ "$rc" -eq 2 ]; then echo "ok    a shallow checkout stops the commit check"; else echo "FAIL  a shallow checkout stops the commit check: exit $rc, wanted 2"; fails=$((fails + 1)); fi
 
 # The baseline CI passes: ci/public-words-baseline.sh. main and a pull request's target branch are different
-# commits, and a tag shares main's name.
+# commits, a tag shares main's name, and GITHUB_BASE_REF names the target branch as GitHub sets it.
 BASE="$(cd "$(dirname "$0")" && pwd)/public-words-baseline.sh"
 baseline() {  # baseline <name> <want: main|before|none> <event> [before, or nomain to delete the fetched main]
   local name=$1 want=$2 event=$3 before=${4:-} d got exp rc
@@ -225,7 +225,7 @@ baseline() {  # baseline <name> <want: main|before|none> <event> [before, or nom
     none) exp="" ;;
   esac
   if [ "$before" = nomain ]; then git -C "$d" update-ref -d refs/remotes/origin/main; before=; fi
-  got=$(EVENT=$event BEFORE=$before bash "$BASE" "$d" 2>/dev/null); rc=$?
+  got=$(GITHUB_BASE_REF=release EVENT=$event BEFORE=$before bash "$BASE" "$d" 2>/dev/null); rc=$?
   rm -rf "$d"
   if [ "$got" = "$exp" ] && { [ -n "$exp" ] || [ "$rc" -ne 0 ]; }; then echo "ok    $name"; else echo "FAIL  $name: got '$got' rc $rc"; fails=$((fails + 1)); fi
 }
