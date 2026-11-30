@@ -38,7 +38,7 @@ impl<'de> Deserialize<'de> for Material {
                         || out.len() >= 8
                         || out.contains_key(&key)
                         || value.is_empty()
-                        || !value.bytes().all(|b| b.is_ascii_graphic())
+                        || value.chars().any(line_break)
                     {
                         return Err(serde::de::Error::custom(
                             "invalid provider credential material",
@@ -51,6 +51,15 @@ impl<'de> Deserialize<'de> for Material {
         }
         d.deserialize_map(Fields)
     }
+}
+
+/// A line break, which a credential value may not hold: the contract's values are nonempty ONE-LINE strings. Spaces,
+/// tabs and any other Unicode text are a value's own and are kept as given.
+fn line_break(c: char) -> bool {
+    matches!(
+        c,
+        '\n' | '\r' | '\u{0b}' | '\u{0c}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+    )
 }
 
 pub fn key_name(key: &str) -> bool {
@@ -114,13 +123,29 @@ mod tests {
             r#"{"api_key":123}"#,
             r#"[]"#,
             r#"{"bad-key":"value"}"#,
-            r#"{"api_key":"two words"}"#,
+            r#"{"api_key":"two\rlines"}"#,
+            "{\"api_key\":\"two\u{2028}lines\"}",
         ] {
             assert!(Material::parse(Some(&encoded(s))).is_err());
         }
         assert!(Material::parse(None).is_err());
         assert!(Material::parse(Some("!!!")).is_err());
         assert!(Material::parse(Some(&encoded(&"x".repeat(8193)))).is_err());
+    }
+    /// The contract's values are nonempty one-line strings: a passphrase with spaces, a tab or non-ASCII text is
+    /// valid and reaches the gateway exactly as given.
+    #[test]
+    fn a_one_line_value_is_kept_exactly_as_given() {
+        for v in [
+            "two words",
+            "tab\there",
+            "pässwörd-日本",
+            " leading and trailing ",
+        ] {
+            let body = serde_json::json!({ "passphrase": v }).to_string();
+            let m = Material::parse(Some(&encoded(&body))).unwrap();
+            assert_eq!(m.for_gateway()["passphrase"], v);
+        }
     }
     #[test]
     fn keyless_material_is_explicit() {

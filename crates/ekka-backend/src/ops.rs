@@ -122,6 +122,11 @@ pub(crate) async fn answer(
         if let Err(c) = parsed.check(b.gateway.workspace()) {
             return Answer::refused(c);
         }
+        // A new connect needs its credentials; refused here, before its token is consumed or anything recorded.
+        // (A redelivery was answered from its record above, with or without them.)
+        if verified.provider_credentials.is_none() {
+            return Answer::refused(Code::CredentialMissing);
+        }
     }
     let gate_token = verified.gate_token.clone();
     let operation_id_header = verified.operation_id.clone();

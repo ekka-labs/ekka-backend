@@ -146,15 +146,21 @@ async fn answer_route(
     // Secret transport is parsed only after signature, scope, grant and body
     // pin verification. Other routes never accept it, even on a valid token.
     let material = crate::provider_credentials::HEADER;
+    // A provider connect may come without it: a redelivery of a change already recorded is answered from its
+    // record, and the one-use credentials it carried are gone. A NEW connect without them is refused before its
+    // token is consumed (`ops.rs`). Two of them, or one that does not parse, is refused here.
     if r.operation == Operation::ProviderConnect {
-        if parts.headers.get_all(material).iter().count() != 1 {
-            return Answer::refused(Code::CredentialMissing);
+        match parts.headers.get_all(material).iter().count() {
+            0 => {}
+            1 => {
+                verified.provider_credentials =
+                    match crate::provider_credentials::Material::parse(header(material)) {
+                        Ok(m) => Some(m),
+                        Err(code) => return Answer::refused(code),
+                    };
+            }
+            _ => return Answer::refused(Code::RequestInvalid),
         }
-        verified.provider_credentials =
-            match crate::provider_credentials::Material::parse(header(material)) {
-                Ok(m) => Some(m),
-                Err(code) => return Answer::refused(code),
-            };
     } else if parts.headers.contains_key(material) {
         return Answer::refused(Code::FieldNotAllowed);
     }

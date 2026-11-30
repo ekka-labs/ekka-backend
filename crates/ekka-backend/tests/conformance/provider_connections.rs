@@ -94,3 +94,29 @@ async fn a_lost_provider_acknowledgement_stays_unknown_across_restart() {
     assert_eq!(h.mutations().len(), 1);
     assert_provider_key_private(&h);
 }
+/// A ROTATION WHOSE ANSWER WAS LOST is redelivered without its one-use credentials (they were spent): the adapter
+/// answers from its record, as `duplicate`, and writes nothing again. A NEW connect without them is refused
+/// CREDENTIAL_MISSING before anything is sent or recorded, and two of them are refused outright.
+#[tokio::test]
+async fn a_redelivered_rotation_without_its_spent_credentials_gets_its_recorded_answer() {
+    let mut h = setup().await;
+    let call = connect(&h);
+    h.send(&call).await.assert_ready();
+    let mut again = call.clone();
+    again.provider_header = None;
+    let replay = h.send(&again).await;
+    replay.assert_ready();
+    assert_eq!(replay.body["delivery"], "duplicate");
+    assert_eq!(h.mutations().len(), 1, "nothing is written again");
+
+    let mut fresh = connect(&h);
+    fresh.provider_header = None;
+    let calls_before = h.gateway_calls().len();
+    h.send(&fresh).await.assert_refused("CREDENTIAL_MISSING");
+    assert_eq!(
+        h.gateway_calls().len(),
+        calls_before,
+        "nothing reaches the gateway"
+    );
+    assert_provider_key_private(&h);
+}
