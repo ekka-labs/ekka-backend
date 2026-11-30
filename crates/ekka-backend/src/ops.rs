@@ -150,6 +150,11 @@ pub(crate) async fn answer(
         recovery.now(),
     );
     rec.approved = approved(route, &a, body);
+    if route.operation == crate::routes::Operation::Start {
+        rec.start_ceiling = enforce::grant(a.verified().grant.as_ref())
+            .ok()
+            .and_then(|g| g.resources);
+    }
     match store.begin(&rec) {
         Ok(()) => {}
         // Another delivery recorded it first: it is that one's to finish.

@@ -38,7 +38,7 @@ pub struct Resources {
 }
 
 /// The most one desk may ask (desks.v1 `resources`). Closed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Ceiling {
     pub max_cpu_millicores: u64,

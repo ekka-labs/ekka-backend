@@ -82,6 +82,10 @@ pub struct Record {
     /// read).
     #[serde(default)]
     pub backend_id: Option<String>,
+    /// A start's CPU and memory limit, from its grant at admission: what a settle marker's read-back holds the desk
+    /// to, since that read-back has no grant. Absent for every other change, and under a grant with no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_ceiling: Option<crate::resources::Ceiling>,
     /// The final answer, once settled.
     #[serde(default)]
     pub answer: Option<Answer>,
@@ -587,6 +591,7 @@ pub fn running(
         last_send_ended_at: None,
         state: State::Running,
         backend_id: None,
+        start_ceiling: None,
         answer: None,
         release_pending: None,
         approved: None,

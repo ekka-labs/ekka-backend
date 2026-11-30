@@ -323,6 +323,9 @@ pub struct Verified {
     /// record, which re-checks it with [`Verifier::verify_stored`].
     /// A signed authorization pinned to this operation, not a credential.
     pub gate_token: String,
+    /// A start's CPU and memory limit as its operation record kept it at admission: the limit a read-back that has
+    /// no grant (a settle marker's) holds the desk to. `None` everywhere else.
+    pub recorded_ceiling: Option<crate::resources::Ceiling>,
     expires: DateTime<Utc>,
     replay: Arc<Replay>,
     gate: Arc<Gate>,
@@ -405,6 +408,7 @@ impl Verified {
             },
             provider_credentials: None,
             gate_token: String::new(),
+            recorded_ceiling: None,
             expires: Utc::now() + Duration::minutes(5),
             replay: Arc::new(Replay {
                 now: Arc::new(Utc::now),
@@ -416,6 +420,13 @@ impl Verified {
 }
 
 impl Admitted {
+    /// This read-back, holding a start's desk to the limit its operation record kept.
+    #[must_use]
+    pub fn with_recorded_ceiling(mut self, ceiling: Option<crate::resources::Ceiling>) -> Self {
+        self.0.recorded_ceiling = ceiling;
+        self
+    }
+
     #[must_use]
     pub fn verified(&self) -> &Verified {
         &self.0
@@ -444,6 +455,7 @@ impl Admitted {
                 credential,
                 provider_credentials: None,
                 gate_token: String::new(),
+                recorded_ceiling: None,
                 expires: Utc::now(),
                 replay: Arc::new(Replay {
                     now: Arc::new(Utc::now),
@@ -477,6 +489,7 @@ impl Admitted {
                 credential,
                 provider_credentials: None,
                 gate_token: gate_token.to_string(),
+                recorded_ceiling: None,
                 expires: Utc::now(),
                 replay: Arc::new(Replay {
                     now: Arc::new(Utc::now),
@@ -716,6 +729,7 @@ impl Verifier {
             credential: Credential { bearer, gate },
             provider_credentials: None,
             gate_token: header.to_string(),
+            recorded_ceiling: None,
             expires: t.expires,
             replay: self.replay.clone(),
             gate: Arc::default(),

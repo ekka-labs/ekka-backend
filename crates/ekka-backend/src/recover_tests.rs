@@ -1653,3 +1653,88 @@ async fn grant_facts_never_runs_an_owed_release() {
         Some("ready".to_string())
     );
 }
+
+/// The desk loses its CPU and memory limit at the desk backend (an edit or a restore).
+fn drop_limit(r: &Rig, desk: &str) {
+    r.w.gw
+        .lock()
+        .unwrap()
+        .sandboxes
+        .get_mut(desk)
+        .unwrap()
+        .spec
+        .as_mut()
+        .unwrap()
+        .template
+        .as_mut()
+        .unwrap()
+        .resources = None;
+}
+
+/// A START THE GATEWAY NEVER SAW, under a grant with a limit, whose desk lost its limit before recovery: the
+/// re-issue reads the desk after its claim, finds no limit, and sends nothing. The start stays running and the
+/// desk stays held; it is never started without the limit its grant requires.
+#[tokio::test]
+async fn a_reissued_start_never_starts_a_desk_that_lost_its_limit() {
+    let mut r = rig().await;
+    r.w.gw.lock().unwrap().faults.answer.insert(
+        "StartSandbox".into(),
+        ekka_backend_fakegw::faults::Planted::Refused {
+            code: tonic::Code::Unavailable,
+            reason: None,
+        },
+    );
+    let a = r
+        .call(Operation::Start, DESK, 1, b"", &signed(1, "write", None))
+        .await;
+    assert_eq!(a.outcome, Outcome::Running, "{a:?}");
+    r.w.gw.lock().unwrap().faults.answer.clear();
+    let sent = r.sent("StartSandbox").len();
+    drop_limit(&r, DESK);
+    r.restart();
+    let s = r.status(DESK, 2).await;
+    assert_eq!(s.outcome, Outcome::Running, "{s:?}");
+    assert_eq!(
+        r.sent("StartSandbox").len(),
+        sent,
+        "the re-issue sends nothing"
+    );
+    assert_eq!(r.state(&rid(1)), State::Running);
+    assert!(r.held(DESK), "the desk stays held");
+}
+
+/// A START SETTLED BY A MARKER, whose desk lost its limit: the marker's read-back has no grant, so it holds the desk
+/// to the limit the start's record kept at admission, and the start is never recorded `ready`.
+#[tokio::test]
+async fn a_start_settled_by_a_marker_is_held_to_the_limit_its_record_kept() {
+    let r = rig().await;
+    r.w.gw
+        .lock()
+        .unwrap()
+        .lose_finalizer
+        .insert("StartSandbox".into());
+    let a = r
+        .call(Operation::Start, DESK, 1, b"", &signed(1, "write", None))
+        .await;
+    assert_eq!(a.outcome, Outcome::Running, "{a:?}");
+    r.w.gw.lock().unwrap().lose_finalizer.clear();
+    assert!(
+        r.r.store()
+            .get(&rid(1))
+            .unwrap()
+            .unwrap()
+            .start_ceiling
+            .is_some(),
+        "the record keeps the start's limit"
+    );
+    r.advance(Duration::hours(24));
+    drop_limit(&r, DESK);
+    r.marker(&rid(1), DESK, |_| {});
+    r.status(DESK, 2).await;
+    assert_ne!(
+        r.answer_of(&rid(1)).outcome,
+        Outcome::Ready,
+        "{:?}",
+        r.answer_of(&rid(1))
+    );
+}

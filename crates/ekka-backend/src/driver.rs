@@ -1018,20 +1018,6 @@ impl Backend {
             Ok(b) => b,
             Err(answer) => return answer,
         };
-        // Under a grant with a CPU and memory limit (a server's, and every grant a create needs), a desk is started
-        // only while it holds a limit inside that grant: one that lost its limit, or holds a larger one, is refused
-        // before anything is sent or claimed. Only a grant with no limit starts a desk made before limits.
-        if start {
-            if let Some(ceiling) = Self::start_ceiling(a) {
-                match self.gateway.sandbox(&bearer, name).await {
-                    Ok(Some(sb)) if !Self::held_within(&sb, &ceiling) => {
-                        return Answer::refused(Code::ConstraintResources);
-                    }
-                    Ok(_) => {}
-                    Err(e) => return self.read_failed(&e),
-                }
-            }
-        }
         if let Err(answer) = self.claim(a, name).await {
             return answer;
         }
@@ -1039,11 +1025,13 @@ impl Backend {
             .await
     }
 
-    /// The CPU and memory limit a start is held to: the write grant's, when it has one.
+    /// The CPU and memory limit a start is held to: its grant's, when it has one, or, for a settle marker's
+    /// read-back (which has no grant), the one its operation record kept at admission.
     fn start_ceiling(a: &Admitted) -> Option<crate::resources::Ceiling> {
         enforce::grant(a.verified().grant.as_ref())
             .ok()
             .and_then(|g| g.resources)
+            .or(a.verified().recorded_ceiling)
     }
 
     /// The desk holds exactly a limit this contract states, inside `ceiling`.
@@ -1062,6 +1050,33 @@ impl Backend {
         // `None`: a read-back only (a settle marker said the change stopped),
         // nothing is sent. Otherwise noted durably first: not noted, not sent.
         if let Some(notes) = send {
+            // Under a grant with a CPU and memory limit (a server's, and every grant a create needs), a desk is
+            // started only while it holds a limit inside that grant: read after the claim, so nothing else changes
+            // the desk between this read and the send. A desk that lost its limit, holds a larger one, or is not
+            // there is refused; a re-issue that finds it so stays unresolved, never sent. Only a grant with no
+            // limit starts a desk made before limits.
+            if start {
+                if let Some(ceiling) = Self::start_ceiling(a) {
+                    let held = match self.gateway.sandbox(bearer, name).await {
+                        Ok(Some(sb)) => Self::held_within(&sb, &ceiling),
+                        Ok(None) => false,
+                        Err(_) if notes.reissue() => {
+                            return Answer::running(&a.verified().request_id)
+                        }
+                        Err(_) => {
+                            return self.refuse_claimed(a, name, Code::BackendUnavailable).await
+                        }
+                    };
+                    if !held {
+                        if notes.reissue() {
+                            return Answer::running(&a.verified().request_id);
+                        }
+                        return self
+                            .refuse_claimed(a, name, Code::ConstraintResources)
+                            .await;
+                    }
+                }
+            }
             if !notes.sending() {
                 return self.not_noted(a, name, notes).await;
             }
