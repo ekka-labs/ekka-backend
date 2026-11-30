@@ -168,6 +168,16 @@ impl Notes for Noted {
     }
 }
 
+/// What a start holds its desk to.
+enum StartRule {
+    /// A grant with no CPU and memory limit: a desk made before limits starts as it always did.
+    NoLimit,
+    /// Its grant's limit: the desk must hold a limit inside it.
+    Within(crate::resources::Ceiling),
+    /// A start recorded before records kept its limit: what it was held to cannot be told, so never `ready`.
+    Unknown,
+}
+
 impl Backend {
     /// The gateway token for this call, by the configured mode only: from the
     /// call's credential, or a pass for the call's own Gate Token. `a` is
@@ -208,15 +218,18 @@ impl Backend {
 
     /// What a gateway refusal of a READ answers.
     fn read_failed(&self, e: &GatewayError) -> Answer {
+        refused(self.read_refusal(e))
+    }
+
+    /// What a failed read answers; a sign-in the desk backend rejected is dropped, never used again.
+    fn read_refusal(&self, e: &GatewayError) -> Code {
         if *e == GatewayError::Unauthenticated {
             self.signin.rejected();
         }
         match e {
-            GatewayError::NotFound => refused(Code::DeskNotFound),
-            GatewayError::Unauthenticated | GatewayError::PermissionDenied => {
-                refused(Code::BackendRefused)
-            }
-            _ => refused(Code::BackendUnavailable),
+            GatewayError::NotFound => Code::DeskNotFound,
+            GatewayError::Unauthenticated | GatewayError::PermissionDenied => Code::BackendRefused,
+            _ => Code::BackendUnavailable,
         }
     }
 
@@ -1025,13 +1038,18 @@ impl Backend {
             .await
     }
 
-    /// The CPU and memory limit a start is held to: its grant's, when it has one, or, for a settle marker's
-    /// read-back (which has no grant), the one its operation record kept at admission.
-    fn start_ceiling(a: &Admitted) -> Option<crate::resources::Ceiling> {
-        enforce::grant(a.verified().grant.as_ref())
-            .ok()
-            .and_then(|g| g.resources)
-            .or(a.verified().recorded_ceiling)
+    /// What a start holds its desk to: its grant's CPU and memory limit, or, for a settle marker's read-back (which
+    /// has no grant), what its operation record kept of it.
+    fn start_rule(a: &Admitted) -> StartRule {
+        use crate::token::RecordedStart;
+        if let Ok(g) = enforce::grant(a.verified().grant.as_ref()) {
+            return g.resources.map_or(StartRule::NoLimit, StartRule::Within);
+        }
+        match a.verified().recorded_start {
+            RecordedStart::Limited(c) => StartRule::Within(c),
+            RecordedStart::Unlimited | RecordedStart::NotGiven => StartRule::NoLimit,
+            RecordedStart::Unknown => StartRule::Unknown,
+        }
     }
 
     /// The desk holds exactly a limit this contract states, inside `ceiling`.
@@ -1056,15 +1074,16 @@ impl Backend {
             // there is refused; a re-issue that finds it so stays unresolved, never sent. Only a grant with no
             // limit starts a desk made before limits.
             if start {
-                if let Some(ceiling) = Self::start_ceiling(a) {
+                if let StartRule::Within(ceiling) = Self::start_rule(a) {
                     let held = match self.gateway.sandbox(bearer, name).await {
                         Ok(Some(sb)) => Self::held_within(&sb, &ceiling),
                         Ok(None) => false,
-                        Err(_) if notes.reissue() => {
-                            return Answer::running(&a.verified().request_id)
-                        }
-                        Err(_) => {
-                            return self.refuse_claimed(a, name, Code::BackendUnavailable).await
+                        Err(e) => {
+                            let code = self.read_refusal(&e);
+                            if notes.reissue() {
+                                return Answer::running(&a.verified().request_id);
+                            }
+                            return self.refuse_claimed(a, name, code).await;
                         }
                     };
                     if !held {
@@ -1103,7 +1122,11 @@ impl Backend {
         // state. Under a grant with a limit, it readies only a desk that still
         // holds one inside it; only under a grant with none does a desk made
         // before limits were required start as it always did.
-        let ceiling = if start { Self::start_ceiling(a) } else { None };
+        let rule = if start {
+            Self::start_rule(a)
+        } else {
+            StartRule::NoLimit
+        };
         self.finish(
             a,
             name,
@@ -1111,9 +1134,12 @@ impl Backend {
             |sb, _| {
                 phase_is(sb, want)
                     && (!start
-                        || match &ceiling {
-                            Some(c) => Self::held_within(sb, c),
-                            None => crate::resources::Held::of(sb) != crate::resources::Held::Other,
+                        || match &rule {
+                            StartRule::Within(c) => Self::held_within(sb, c),
+                            StartRule::NoLimit => {
+                                crate::resources::Held::of(sb) != crate::resources::Held::Other
+                            }
+                            StartRule::Unknown => false,
                         })
             },
             false,

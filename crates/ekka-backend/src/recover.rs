@@ -314,7 +314,7 @@ impl Recovery {
         // admission that can only read (`Backend::read_back`): a Govern key
         // rotated since never holds a settled desk forever.
         let reader = Admitted::for_read_back(rid, &rec.operation_id_header, credential.clone())
-            .with_recorded_ceiling(rec.start_ceiling);
+            .with_recorded_start(rec.recorded_start());
         match self.fence(b, &reader, rec, admitted_at).await {
             Fence::Stopped => {
                 let answer = b

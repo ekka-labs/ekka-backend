@@ -154,6 +154,7 @@ pub(crate) async fn answer(
         rec.start_ceiling = enforce::grant(a.verified().grant.as_ref())
             .ok()
             .and_then(|g| g.resources);
+        rec.start_limit_recorded = true;
     }
     match store.begin(&rec) {
         Ok(()) => {}

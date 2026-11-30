@@ -323,9 +323,9 @@ pub struct Verified {
     /// record, which re-checks it with [`Verifier::verify_stored`].
     /// A signed authorization pinned to this operation, not a credential.
     pub gate_token: String,
-    /// A start's CPU and memory limit as its operation record kept it at admission: the limit a read-back that has
-    /// no grant (a settle marker's) holds the desk to. `None` everywhere else.
-    pub recorded_ceiling: Option<crate::resources::Ceiling>,
+    /// What a start's operation record kept of its grant's CPU and memory limit: what a read-back that has no grant
+    /// (a settle marker's) holds the desk to. `NotGiven` everywhere else.
+    pub recorded_start: RecordedStart,
     expires: DateTime<Utc>,
     replay: Arc<Replay>,
     gate: Arc<Gate>,
@@ -339,6 +339,20 @@ impl std::fmt::Debug for Verified {
             .field("operation_id", &self.operation_id)
             .finish_non_exhaustive()
     }
+}
+
+/// What a start's operation record kept of its grant's CPU and memory limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RecordedStart {
+    /// Not a marker's read-back of a start: the call's own grant decides.
+    #[default]
+    NotGiven,
+    /// A start recorded before records kept its limit: what it was held to cannot be told.
+    Unknown,
+    /// Its grant had no limit.
+    Unlimited,
+    /// Its grant's limit.
+    Limited(crate::resources::Ceiling),
 }
 
 /// A NEW operation, admitted: its token is consumed, and only this executes.
@@ -408,7 +422,7 @@ impl Verified {
             },
             provider_credentials: None,
             gate_token: String::new(),
-            recorded_ceiling: None,
+            recorded_start: RecordedStart::NotGiven,
             expires: Utc::now() + Duration::minutes(5),
             replay: Arc::new(Replay {
                 now: Arc::new(Utc::now),
@@ -420,10 +434,10 @@ impl Verified {
 }
 
 impl Admitted {
-    /// This read-back, holding a start's desk to the limit its operation record kept.
+    /// This read-back, holding a start's desk to what its operation record kept of its limit.
     #[must_use]
-    pub fn with_recorded_ceiling(mut self, ceiling: Option<crate::resources::Ceiling>) -> Self {
-        self.0.recorded_ceiling = ceiling;
+    pub fn with_recorded_start(mut self, recorded: RecordedStart) -> Self {
+        self.0.recorded_start = recorded;
         self
     }
 
@@ -455,7 +469,7 @@ impl Admitted {
                 credential,
                 provider_credentials: None,
                 gate_token: String::new(),
-                recorded_ceiling: None,
+                recorded_start: RecordedStart::NotGiven,
                 expires: Utc::now(),
                 replay: Arc::new(Replay {
                     now: Arc::new(Utc::now),
@@ -489,7 +503,7 @@ impl Admitted {
                 credential,
                 provider_credentials: None,
                 gate_token: gate_token.to_string(),
-                recorded_ceiling: None,
+                recorded_start: RecordedStart::NotGiven,
                 expires: Utc::now(),
                 replay: Arc::new(Replay {
                     now: Arc::new(Utc::now),
@@ -729,7 +743,7 @@ impl Verifier {
             credential: Credential { bearer, gate },
             provider_credentials: None,
             gate_token: header.to_string(),
-            recorded_ceiling: None,
+            recorded_start: RecordedStart::NotGiven,
             expires: t.expires,
             replay: self.replay.clone(),
             gate: Arc::default(),

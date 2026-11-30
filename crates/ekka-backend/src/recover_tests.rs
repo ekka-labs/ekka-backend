@@ -1718,17 +1718,49 @@ async fn a_start_settled_by_a_marker_is_held_to_the_limit_its_record_kept() {
         .await;
     assert_eq!(a.outcome, Outcome::Running, "{a:?}");
     r.w.gw.lock().unwrap().lose_finalizer.clear();
+    let kept = r.r.store().get(&rid(1)).unwrap().unwrap();
     assert!(
-        r.r.store()
-            .get(&rid(1))
-            .unwrap()
-            .unwrap()
-            .start_ceiling
-            .is_some(),
+        kept.start_ceiling.is_some() && kept.start_limit_recorded,
         "the record keeps the start's limit"
     );
     r.advance(Duration::hours(24));
     drop_limit(&r, DESK);
+    r.marker(&rid(1), DESK, |_| {});
+    r.status(DESK, 2).await;
+    assert_ne!(
+        r.answer_of(&rid(1)).outcome,
+        Outcome::Ready,
+        "{:?}",
+        r.answer_of(&rid(1))
+    );
+}
+
+/// A START RECORDED BEFORE RECORDS KEPT ITS LIMIT (an earlier build): what it was held to cannot be told, so a
+/// marker never settles it `ready`, even when the desk holds a limit.
+#[tokio::test]
+async fn a_start_recorded_without_its_limit_is_never_settled_ready_by_a_marker() {
+    let r = rig().await;
+    r.w.gw
+        .lock()
+        .unwrap()
+        .lose_finalizer
+        .insert("StartSandbox".into());
+    let a = r
+        .call(Operation::Start, DESK, 1, b"", &signed(1, "write", None))
+        .await;
+    assert_eq!(a.outcome, Outcome::Running, "{a:?}");
+    r.w.gw.lock().unwrap().lose_finalizer.clear();
+    // The record as an earlier build wrote it: no limit kept.
+    let path =
+        r.w.dir
+            .path()
+            .join("state/operations")
+            .join(format!("{}.json", rid(1)));
+    let mut rec: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let o = rec.as_object_mut().unwrap();
+    assert!(o.remove("start_limit_recorded").is_some() && o.remove("start_ceiling").is_some());
+    std::fs::write(&path, serde_json::to_vec(&rec).unwrap()).unwrap();
+    r.advance(Duration::hours(24));
     r.marker(&rid(1), DESK, |_| {});
     r.status(DESK, 2).await;
     assert_ne!(

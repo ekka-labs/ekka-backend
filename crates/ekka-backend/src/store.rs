@@ -38,6 +38,22 @@ pub enum State {
     Settled,
 }
 
+impl Record {
+    /// What this record kept of a start's limit, for a read-back that has no grant.
+    #[must_use]
+    pub fn recorded_start(&self) -> crate::token::RecordedStart {
+        use crate::token::RecordedStart;
+        if self.operation != crate::routes::Operation::Start.name() {
+            return RecordedStart::NotGiven;
+        }
+        match (self.start_limit_recorded, self.start_ceiling) {
+            (false, _) => RecordedStart::Unknown,
+            (true, Some(c)) => RecordedStart::Limited(c),
+            (true, None) => RecordedStart::Unlimited,
+        }
+    }
+}
+
 /// One operation's record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -86,6 +102,11 @@ pub struct Record {
     /// to, since that read-back has no grant. Absent for every other change, and under a grant with no limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_ceiling: Option<crate::resources::Ceiling>,
+    /// Set on every start recorded with its limit kept in `start_ceiling` (absent there: its grant had none). A
+    /// start recorded without it, by an earlier build, is held to an unknown limit, so a marker never settles it
+    /// `ready`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub start_limit_recorded: bool,
     /// The final answer, once settled.
     #[serde(default)]
     pub answer: Option<Answer>,
@@ -592,6 +613,7 @@ pub fn running(
         state: State::Running,
         backend_id: None,
         start_ceiling: None,
+        start_limit_recorded: false,
         answer: None,
         release_pending: None,
         approved: None,
