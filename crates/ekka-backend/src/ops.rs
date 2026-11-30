@@ -115,7 +115,7 @@ pub(crate) async fn answer(
     // Do not persist an invalid provider body, especially a caller trying to
     // put plaintext credentials into it. Only the closed metadata shape is kept.
     if route.operation == Operation::ProviderConnect {
-        let parsed = match enforce::body::<crate::driver::provider_connect::ConnectBody>(body) {
+        let parsed = match enforce::request::<crate::driver::provider_connect::ConnectBody>(body) {
             Ok(p) => p,
             Err(c) => return Answer::refused(c),
         };
@@ -294,7 +294,7 @@ async fn dispatch(
 ) -> Answer {
     let desk = route.desk.as_deref().unwrap_or_default();
     match route.operation {
-        Operation::Create => match enforce::body::<CreateBody>(body) {
+        Operation::Create => match enforce::request::<CreateBody>(body) {
             Ok(c) => b.create(a, &c, notes).await,
             Err(code) => Answer::refused(code),
         },
@@ -303,11 +303,11 @@ async fn dispatch(
         Operation::Start => b.stop_or_start(a, desk, true, notes).await,
         Operation::Status => b.status(a, desk).await,
         Operation::PolicyGet => b.policy_get(a, desk).await,
-        Operation::PolicySet => match enforce::body::<PolicySetBody>(body) {
+        Operation::PolicySet => match enforce::request::<PolicySetBody>(body) {
             Ok(p) => b.policy_set(a, desk, &p, notes).await,
             Err(code) => Answer::refused(code),
         },
-        Operation::ProviderDetach => match enforce::body::<DetachBody>(body) {
+        Operation::ProviderDetach => match enforce::request::<DetachBody>(body) {
             Ok(d) => {
                 let provider = route.provider.as_deref().unwrap_or_default();
                 b.detach(a, desk, provider, &d.expected_resource_version, notes)
@@ -316,7 +316,7 @@ async fn dispatch(
             Err(code) => Answer::refused(code),
         },
         Operation::ApprovalMode => {
-            match enforce::body::<crate::driver::discovery::ApprovalModeBody>(body) {
+            match enforce::request::<crate::driver::discovery::ApprovalModeBody>(body) {
                 Ok(m) => b.approval_mode(a, desk, &m, notes).await,
                 Err(code) => Answer::refused(code),
             }
@@ -328,7 +328,7 @@ async fn dispatch(
                 .await
         }
         Operation::ProviderConnect => {
-            match enforce::body::<crate::driver::provider_connect::ConnectBody>(body) {
+            match enforce::request::<crate::driver::provider_connect::ConnectBody>(body) {
                 Ok(p) => b.connect_provider(a, &p, notes).await,
                 Err(code) => Answer::refused(code),
             }

@@ -43,6 +43,7 @@ mod redact;
 mod resources;
 mod routes;
 mod server;
+mod services;
 mod signin;
 mod socket;
 mod store;

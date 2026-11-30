@@ -2,6 +2,7 @@
 //! the code of the limit, before any backend call; one planted post-write
 //! mismatch for each compared part answers `unknown`.
 
+use super::{DESK_ID_ENV, DESK_ID_LABEL};
 use serde_json::{json, Value};
 
 use super::{
@@ -229,19 +230,25 @@ fn each_planted_create_is_refused_by_the_limit_it_breaks() {
             json!({ "keep_alive": false }),
             false,
         ),
-        // Contracts 0.90.0 lets a create carry the desk's services and its EKKA
-        // ID. This adapter does not start services or set the ID yet, so it
-        // refuses both rather than make a desk without them.
+        // Contracts 0.90.0: a create may carry the desk's services; a list
+        // ekka-desk-init would refuse is refused here first, whole.
         (
-            "services (contracts 0.90.0, not yet started by this adapter)",
-            Code::FieldNotAllowed,
-            json!({ "services": { "version": 1, "services": [{ "name": "web", "command": ["/usr/bin/true"], "restart": "always" }] } }),
+            "a service whose program is not an absolute path",
+            Code::RequestInvalid,
+            json!({ "services": { "version": 1, "services": [{ "name": "web", "command": ["true"], "restart": "always" }] } }),
+            false,
+        ),
+        // The desk's EKKA ID: a lowercase UUID only, and never set by the caller's environment.
+        (
+            "a desk_id that is not a lowercase UUID",
+            Code::RequestInvalid,
+            json!({ "desk_id": "0B7C9A52-3F1E-4D6A-9C2B-8E5F4A1D7C03" }),
             false,
         ),
         (
-            "a desk_id (contracts 0.90.0, not yet set by this adapter)",
+            "an environment that sets EKKA_DESK_ID",
             Code::FieldNotAllowed,
-            json!({ "desk_id": "0b7c9a52-3f1e-4d6a-9c2b-8e5f4a1d7c03" }),
+            json!({ "environment": { "EKKA_DESK_ID": "0b7c9a52-3f1e-4d6a-9c2b-8e5f4a1d7c03" } }),
             false,
         ),
     ];
@@ -500,6 +507,9 @@ fn a_resulting_desk_that_differs_from_the_request_does_not_match() {
         policy: &policy(),
         providers: &providers,
         resources: Some(LIMIT),
+        command: None,
+        env_id: None,
+        label_id: None,
     };
     let made = || {
         json!({ "spec": { "template": { "image": IMAGE, "resources": { "limits": { "cpu": "2000m", "memory": "4096Mi" } } },
@@ -722,4 +732,173 @@ fn a_discovery_desk_reaches_the_public_internet_only_inside_the_grant() {
 fn a_follow_form_is_not_desk_limits() {
     let follow = json!({"follow": {"grant": "org_desks"}, "requires_role": "admin"});
     assert_eq!(grant(Some(&follow)).unwrap_err(), Code::ConstraintsInvalid);
+}
+
+/// Services and the desk's ID in the post-write comparison: exactly what was
+/// sent, and nothing of them when nothing was.
+#[test]
+fn a_resulting_desk_carries_exactly_its_services_and_id() {
+    let providers = vec!["github".to_string()];
+    let id = "3f2b8c1e-9a4d-4e6f-8b2a-1c3d5e7f9a0b";
+    let cmd = vec![
+        "/usr/local/bin/ekka-desk-init".to_string(),
+        "{}".to_string(),
+    ];
+    let e = Expected {
+        image: IMAGE,
+        policy: &policy(),
+        providers: &providers,
+        resources: Some(LIMIT),
+        command: Some(cmd.clone()),
+        env_id: Some(id),
+        label_id: Some(id),
+    };
+    let made = || {
+        json!({ "metadata": { "labels": { DESK_ID_LABEL: id } },
+                "spec": { "template": { "image": IMAGE, "resources": { "limits": { "cpu": "2000m", "memory": "4096Mi" } } },
+                          "providers": ["github"], "policy": policy(), "environment": { DESK_ID_ENV: id },
+                          "command": cmd, "restartPolicy": "SANDBOX_RESTART_POLICY_NEVER" } })
+    };
+    assert!(result_matches(&e, &made()));
+    let plants: Vec<(&str, Plant)> = vec![
+        (
+            "no command",
+            Box::new(|s| s["spec"]["command"] = Value::Null),
+        ),
+        (
+            "another argument",
+            Box::new(|s| s["spec"]["command"][1] = json!("[]")),
+        ),
+        (
+            "an extra argument",
+            Box::new(|s| {
+                s["spec"]["command"] = json!(["/usr/local/bin/ekka-desk-init", "{}", "x"])
+            }),
+        ),
+        (
+            "restart always",
+            Box::new(|s| s["spec"]["restartPolicy"] = json!("SANDBOX_RESTART_POLICY_ALWAYS")),
+        ),
+        (
+            "no restart policy",
+            Box::new(|s| s["spec"]["restartPolicy"] = Value::Null),
+        ),
+        (
+            "no id in the environment",
+            Box::new(|s| s["spec"]["environment"] = json!({})),
+        ),
+        (
+            "another id in the environment",
+            Box::new(|s| s["spec"]["environment"][DESK_ID_ENV] = json!("x")),
+        ),
+        (
+            "no id label",
+            Box::new(|s| s["metadata"]["labels"] = json!({})),
+        ),
+        (
+            "another id label",
+            Box::new(|s| s["metadata"]["labels"][DESK_ID_LABEL] = json!("x")),
+        ),
+    ];
+    for (why, plant) in plants {
+        let mut s = made();
+        plant(&mut s);
+        assert!(!result_matches(&e, &s), "{why}");
+    }
+    // Neither asked: no command (NVIDIA OpenShell stores an omitted one
+    // empty), the gateway's default restart, and no ID anywhere.
+    let plain = Expected {
+        command: None,
+        env_id: None,
+        label_id: None,
+        ..e
+    };
+    let mut bare = made();
+    bare["spec"].as_object_mut().unwrap().remove("command");
+    bare["spec"]["environment"] = json!({});
+    bare["metadata"]["labels"] = json!({});
+    assert!(result_matches(&plain, &bare), "no command");
+    let mut shell = bare.clone();
+    shell["spec"]["command"] = json!([]);
+    assert!(result_matches(&plain, &shell), "an empty command");
+    shell["spec"]["command"] = json!(["/bin/bash", "-l"]);
+    assert!(!result_matches(&plain, &shell), "a command nobody sent");
+    bare["spec"]
+        .as_object_mut()
+        .unwrap()
+        .remove("restartPolicy");
+    assert!(result_matches(&plain, &bare), "restart left unspecified");
+    let mut stray = bare.clone();
+    stray["spec"]["environment"][DESK_ID_ENV] = json!(id);
+    assert!(!result_matches(&plain, &stray), "an id nobody sent");
+    let mut stray = bare.clone();
+    stray["metadata"]["labels"][DESK_ID_LABEL] = json!(id);
+    assert!(!result_matches(&plain, &stray), "a label nobody sent");
+    bare["spec"]["restartPolicy"] = json!("SANDBOX_RESTART_POLICY_ALWAYS");
+    assert!(
+        !result_matches(&plain, &bare),
+        "a desk the gateway replaces"
+    );
+}
+
+/// A create an older adapter admitted with `EKKA_DESK_ID` in the caller's
+/// environment (its grant allowed the key) still recovers: [`recheck`]
+/// rebuilds it, and its desk is compared with that value in the environment
+/// and no label. A new admission refuses the same body.
+#[test]
+fn a_create_admitted_before_the_reserved_name_still_recovers() {
+    let mut g = grant(Some(&crate::driver::tests::grant())).unwrap();
+    g.environment_keys.push(DESK_ID_ENV.to_string());
+    let id = "3f2b8c1e-9a4d-4e6f-8b2a-1c3d5e7f9a0b";
+    let b = crate::driver::tests::create_body(json!({ "environment": { DESK_ID_ENV: id } }));
+    assert_eq!(
+        create(&g, &b).err(),
+        Some(Code::FieldNotAllowed),
+        "a new admission"
+    );
+    assert!(
+        super::recheck(&g, &b).is_ok(),
+        "the recovery of an admitted one"
+    );
+    let e = crate::driver::Backend::expected(&b);
+    assert_eq!((e.env_id, e.label_id), (Some(id), None));
+    let desk = json!({ "metadata": { "labels": {} },
+        "spec": { "template": { "image": b.image, "resources": { "limits": { "cpu": "2000m", "memory": "4096Mi" } } },
+                  "providers": ["github"], "policy": b.policy, "environment": { DESK_ID_ENV: id } } });
+    assert!(result_matches(&e, &desk), "as the older adapter made it");
+    let mut labelled = desk.clone();
+    labelled["metadata"]["labels"][DESK_ID_LABEL] = json!(id);
+    assert!(!result_matches(&e, &labelled), "a label it never sent");
+}
+
+/// A new request's body is an object: an array, which a derived reader would
+/// take field by field, is refused. A body an older adapter admitted and
+/// recorded in that shape still reads, so its recovery can settle it.
+#[test]
+fn a_new_body_that_is_not_an_object_is_refused_but_a_recorded_one_still_reads() {
+    let b = crate::driver::tests::create_body(json!({}));
+    let positional = json!([b.name, b.image, b.policy, b.providers, {}, null,
+        { "cpu_millicores": 2000, "memory_mib": 4096 }])
+    .to_string();
+    assert_eq!(
+        super::request::<CreateBody>(positional.as_bytes()).err(),
+        Some(Code::RequestInvalid)
+    );
+    assert_eq!(
+        super::request::<CreateBody>(b"  null").err(),
+        Some(Code::RequestInvalid)
+    );
+    assert_eq!(
+        super::request::<CreateBody>(b"").err(),
+        Some(Code::RequestInvalid)
+    );
+    let recorded =
+        body::<CreateBody>(positional.as_bytes()).expect("a recorded positional create reads");
+    assert_eq!(recorded.name, "code-desk");
+    let object = serde_json::to_vec(
+        &json!({ "name": "code-desk", "image": IMAGE, "policy": policy(),
+        "providers": ["github"], "resources": { "cpu_millicores": 2000, "memory_mib": 4096 } }),
+    )
+    .unwrap();
+    assert!(super::request::<CreateBody>(&object).is_ok());
 }

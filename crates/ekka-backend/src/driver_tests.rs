@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use ekka_backend_fakegw::faults::Planted;
 use ekka_backend_fakegw::{fake_enclave, fake_gateway, fake_issuer};
 
-use super::Backend;
+use super::{Backend, DESK_ID_LABEL};
 use crate::answer::{Answer, Code, Outcome as AnswerOutcome};
 use crate::claims::Claims;
 use crate::digest_cmd::policy_digest;
@@ -729,4 +729,218 @@ async fn a_limited_start_of_a_desk_that_is_not_there_is_desk_not_found() {
             .any(|c| c.contains("Start")),
         "nothing was sent"
     );
+}
+
+#[test]
+fn a_create_with_services_makes_init_the_main_program_and_never_replaces_the_desk() {
+    let body = create_body(json!({ "services": { "version": 1, "services": [
+        { "name": "recorder", "command": ["/usr/local/bin/rec"], "restart": "on-failure" } ] } }));
+    let req = Backend::create_request(
+        &body,
+        Default::default(),
+        "00000000-0000-5000-8000-000000000001",
+    );
+    let spec = req.spec.expect("spec");
+    assert_eq!(
+        spec.command.first().map(String::as_str),
+        Some(crate::services::INIT_PATH)
+    );
+    assert_eq!(spec.command.len(), 2, "init and exactly one argument");
+    assert_eq!(
+        spec.restart_policy,
+        openshell_proto::openshell::v1::SandboxRestartPolicy::Never as i32
+    );
+}
+
+#[test]
+fn a_create_without_services_is_exactly_as_before() {
+    let req = Backend::create_request(
+        &create_body(json!({})),
+        Default::default(),
+        "00000000-0000-5000-8000-000000000002",
+    );
+    let spec = req.spec.expect("spec");
+    assert!(spec.command.is_empty());
+    assert_eq!(spec.restart_policy, 0);
+}
+
+#[test]
+fn a_bad_service_list_is_refused_before_the_backend_is_called() {
+    let body = create_body(json!({ "services": { "version": 1, "services": [
+        { "name": "recorder", "command": ["rec"], "restart": "on-failure" } ] } }));
+    assert_eq!(
+        crate::enforce::create(&crate::enforce::grant(Some(&grant())).unwrap(), &body).err(),
+        Some(Code::RequestInvalid)
+    );
+}
+
+#[test]
+fn the_desk_id_reaches_the_desk_as_ekka_desk_id_and_as_a_label() {
+    let id = "3f2b8c1e-9a4d-4e6f-8b2a-1c3d5e7f9a0b";
+    let req = Backend::create_request(
+        &create_body(json!({ "desk_id": id })),
+        Default::default(),
+        "00000000-0000-5000-8000-000000000003",
+    );
+    assert_eq!(req.labels.get(DESK_ID_LABEL).map(String::as_str), Some(id));
+    let spec = req.spec.expect("spec");
+    assert_eq!(
+        spec.environment.get("EKKA_DESK_ID").map(String::as_str),
+        Some(id)
+    );
+}
+
+#[test]
+fn no_desk_id_sets_nothing() {
+    let req = Backend::create_request(
+        &create_body(json!({})),
+        Default::default(),
+        "00000000-0000-5000-8000-000000000004",
+    );
+    assert!(!req.labels.contains_key(DESK_ID_LABEL));
+    assert!(!req
+        .spec
+        .expect("spec")
+        .environment
+        .contains_key("EKKA_DESK_ID"));
+}
+
+#[test]
+fn a_bad_desk_id_or_a_caller_set_ekka_desk_id_is_refused() {
+    let g = crate::enforce::grant(Some(&grant())).unwrap();
+    for bad in [
+        "not-a-uuid",
+        "3F2B8C1E-9A4D-4E6F-8B2A-1C3D5E7F9A0B",
+        "3f2b8c1e9a4d4e6f8b2a1c3d5e7f9a0b",
+    ] {
+        assert_eq!(
+            crate::enforce::create(&g, &create_body(json!({ "desk_id": bad }))).err(),
+            Some(Code::RequestInvalid),
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        crate::enforce::create(
+            &g,
+            &create_body(json!({ "environment": { "EKKA_DESK_ID": "x" } }))
+        )
+        .err(),
+        Some(Code::FieldNotAllowed)
+    );
+}
+
+/// The create body as the contract states it: present means a value of its
+/// type. `null`, and an array where an object belongs, are refused.
+#[test]
+fn null_or_positional_services_and_a_null_desk_id_are_refused() {
+    let with = |k: &str, v: Value| {
+        let mut b = json!({ "name": "code-desk", "image": IMAGE, "policy": policy(), "providers": ["github"],
+                            "resources": { "cpu_millicores": 2000, "memory_mib": 4096 } });
+        b[k] = v;
+        serde_json::to_vec(&b).unwrap()
+    };
+    for (why, bytes) in [
+        ("services null", with("services", Value::Null)),
+        ("desk_id null", with("desk_id", Value::Null)),
+        (
+            "services as an array",
+            with(
+                "services",
+                json!([1, [{ "name": "x1", "command": ["/a"], "restart": "never" }]]),
+            ),
+        ),
+        (
+            "a service as an array",
+            with(
+                "services",
+                json!({ "version": 1, "services": [["x1", ["/a"], "never"]] }),
+            ),
+        ),
+    ] {
+        assert_eq!(
+            crate::enforce::body::<CreateBody>(&bytes).err(),
+            Some(Code::RequestInvalid),
+            "{why}"
+        );
+    }
+    assert!(crate::enforce::body::<CreateBody>(&with("services",
+        json!({ "version": 1, "services": [{ "name": "x1", "command": ["/a"], "restart": "never" }] }))).is_ok());
+}
+
+pub(crate) const SERVICES_ID: &str = "3f2b8c1e-9a4d-4e6f-8b2a-1c3d5e7f9a0b";
+
+pub(crate) fn services_body() -> Value {
+    json!({ "desk_id": SERVICES_ID, "services": { "version": 1, "services": [
+        { "name": "recorder", "command": ["/usr/local/bin/rec"], "restart": "on-failure" } ] } })
+}
+
+/// A services create the gateway made as asked settles `ready`.
+#[tokio::test]
+async fn a_services_desk_made_as_asked_is_ready() {
+    let w = world().await;
+    let a =
+        w.b.create(
+            &admitted(),
+            &create_body(services_body()),
+            &crate::driver::Noted,
+        )
+        .await;
+    assert_eq!(a.outcome, AnswerOutcome::Ready, "{a:?}");
+}
+
+/// The read-back covers what a services create sends: the main program, the
+/// restart policy, and the desk's ID in its environment and on its label.
+/// The gateway losing or changing any one of them is `unknown`, never `ready`.
+#[tokio::test]
+async fn a_services_desk_made_otherwise_than_asked_is_unknown() {
+    type Spoil = fn(&mut openshell_proto::openshell::v1::Sandbox);
+    let spoils: [(&str, Spoil); 6] = [
+        ("no command", |sb| sb.spec.as_mut().unwrap().command.clear()),
+        ("another command", |sb| {
+            sb.spec.as_mut().unwrap().command[1] = "{}".into()
+        }),
+        ("restart always", |sb| {
+            sb.spec.as_mut().unwrap().restart_policy =
+                openshell_proto::openshell::v1::SandboxRestartPolicy::Always as i32
+        }),
+        ("no restart policy", |sb| {
+            sb.spec.as_mut().unwrap().restart_policy = 0
+        }),
+        ("another desk id in the environment", |sb| {
+            sb.spec
+                .as_mut()
+                .unwrap()
+                .environment
+                .insert("EKKA_DESK_ID".into(), "0".repeat(36));
+        }),
+        ("no desk id label", |sb| {
+            sb.metadata.as_mut().unwrap().labels.remove(DESK_ID_LABEL);
+        }),
+    ];
+    for (why, spoil) in spoils {
+        let w = world().await;
+        w.gw.lock().unwrap().rewrite_created = Some(spoil);
+        let a =
+            w.b.create(
+                &admitted(),
+                &create_body(services_body()),
+                &crate::driver::Noted,
+            )
+            .await;
+        assert_eq!(a.outcome, AnswerOutcome::Unknown, "{why}: {a:?}");
+    }
+}
+
+/// A plain create sends no command and NVIDIA OpenShell stores none: a desk
+/// that comes back with one is `unknown`.
+#[tokio::test]
+async fn a_plain_desk_that_comes_back_with_a_command_is_unknown() {
+    let w = world().await;
+    w.gw.lock().unwrap().rewrite_created = Some(|sb| {
+        sb.spec.as_mut().unwrap().command = vec!["/bin/sh".into(), "-c".into(), "true".into()];
+    });
+    let a =
+        w.b.create(&admitted(), &create_body(json!({})), &crate::driver::Noted)
+            .await;
+    assert_eq!(a.outcome, AnswerOutcome::Unknown, "{a:?}");
 }

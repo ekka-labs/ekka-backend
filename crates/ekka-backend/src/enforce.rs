@@ -54,6 +54,35 @@ pub(crate) struct CreateBody {
     /// refuses a create without one.
     #[serde(default)]
     pub resources: Option<crate::resources::Resources>,
+    /// Programs the desk starts with and keeps running. Absent: none; `null`
+    /// is refused.
+    #[serde(default, deserialize_with = "crate::services::present")]
+    pub services: Option<crate::services::Services>,
+    /// The desk's EKKA ID, minted by the Enclave at create: a lowercase UUID. The adapter puts it in the desk as
+    /// `EKKA_DESK_ID` and on the `ekka.ai/desk-id` label; the caller's environment may never set it.
+    /// Absent: none; `null` is refused.
+    #[serde(default, deserialize_with = "some_string")]
+    pub desk_id: Option<String>,
+}
+
+/// A field that, when present, is a string: `null` is refused, not read as absent.
+fn some_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
+/// The variable a desk reads its EKKA ID from. Set by the adapter from `desk_id`, never by a caller.
+pub(crate) const DESK_ID_ENV: &str = "EKKA_DESK_ID";
+/// The label a desk carries its EKKA ID on.
+pub(crate) const DESK_ID_LABEL: &str = "ekka.ai/desk-id";
+
+/// A desk ID: a lowercase UUID, 8-4-4-4-12 hex digits.
+pub(crate) fn desk_id(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 36
+        && b.iter().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => *c == b'-',
+            _ => c.is_ascii_digit() || (b'a'..=b'f').contains(c),
+        })
 }
 
 /// A policy change's body: the contract's `policy_set_body`. Its fields are
@@ -91,11 +120,40 @@ pub(crate) fn body<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Co
     })
 }
 
+/// A NEW request's body: [`body`], and an object, as every body the contract
+/// states is. A derived reader would also take an array field by field; a new
+/// request is refused it. A recorded body is read with [`body`] alone, as the
+/// adapter that admitted it read it.
+///
+/// # Errors
+/// As [`body`]; not an object: `REQUEST_INVALID`.
+pub(crate) fn request<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Code> {
+    if bytes.iter().find(|c| !c.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(Code::RequestInvalid);
+    }
+    body(bytes)
+}
+
 /// A create, before the backend is called.
 ///
 /// # Errors
 /// The limit that refused it.
 pub(crate) fn create(g: &DeskConstraints, b: &CreateBody) -> Result<Value, Code> {
+    // Only EKKA names a desk. Checked at admission: a create an older adapter
+    // admitted with the variable in its environment is re-checked by
+    // [`recheck`] and finishes as it was asked.
+    if b.environment.contains_key(DESK_ID_ENV) {
+        return Err(Code::FieldNotAllowed);
+    }
+    recheck(g, b)
+}
+
+/// Every rule of [`create`] but the one on `EKKA_DESK_ID` in the caller's
+/// environment: a recovered create, already admitted, is rebuilt with it.
+///
+/// # Errors
+/// The limit that refused it.
+pub(crate) fn recheck(g: &DeskConstraints, b: &CreateBody) -> Result<Value, Code> {
     if !crate::routes::plain_name(&b.name) {
         return Err(Code::RequestInvalid);
     }
@@ -117,6 +175,12 @@ pub(crate) fn create(g: &DeskConstraints, b: &CreateBody) -> Result<Value, Code>
         if !g.providers.contains(p) {
             return Err(Code::ConstraintProviders);
         }
+    }
+    if let Some(s) = &b.services {
+        s.check().map_err(|_| Code::RequestInvalid)?;
+    }
+    if b.desk_id.as_deref().is_some_and(|d| !desk_id(d)) {
+        return Err(Code::RequestInvalid);
     }
     for (k, v) in &b.environment {
         if !v.is_string() {
@@ -468,6 +532,16 @@ pub(crate) struct Expected<'a> {
     /// The limit asked; `None` only for an operation an older adapter
     /// recorded, whose desk must then hold none.
     pub resources: Option<crate::resources::Resources>,
+    /// The exact main program when the create declared services; `None`:
+    /// none was sent, and the gateway's own default stands.
+    pub command: Option<Vec<String>>,
+    /// `EKKA_DESK_ID` in the desk's environment as sent: from `desk_id`, or
+    /// from the caller's environment for a create an older adapter admitted.
+    /// `None`: the desk has none.
+    pub env_id: Option<&'a str>,
+    /// The `ekka.ai/desk-id` label as sent: only from `desk_id`. `None`: the
+    /// desk has none.
+    pub label_id: Option<&'a str>,
 }
 
 /// The POST-WRITE comparison: the sandbox the backend reports
@@ -506,7 +580,31 @@ pub(crate) fn result_matches(e: &Expected<'_>, sandbox: &Value) -> bool {
         // must hold none, as it always did.
         None => held == crate::resources::Held::None,
     };
-    image_ok && providers_ok && policy_ok && template_ok && resources_ok
+    // Declared services: exactly the main program sent, and the gateway never
+    // replaces the desk. None declared: no command was sent, and NVIDIA
+    // OpenShell (v0.1.4) stores an omitted command empty, so the desk holds
+    // none; its restart policy is the gateway's default, stored as never (or
+    // unset, on a desk made before it was).
+    let restart = &spec["restartPolicy"];
+    let never = restart == "SANDBOX_RESTART_POLICY_NEVER" || restart == 1;
+    let launch_ok = match &e.command {
+        Some(want) => {
+            let got: Option<Vec<&str>> = spec["command"]
+                .as_array()
+                .map(|a| a.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
+                .and_then(|v| v);
+            got.is_some_and(|g| g.iter().copied().eq(want.iter().map(String::as_str))) && never
+        }
+        None => {
+            spec["command"].as_array().is_none_or(Vec::is_empty) && (never || restart.is_null())
+        }
+    };
+    // The desk's EKKA ID, in its environment and on its label, exactly as sent,
+    // and neither when none was.
+    let env_id = spec["environment"][DESK_ID_ENV].as_str();
+    let label_id = sandbox["metadata"]["labels"][DESK_ID_LABEL].as_str();
+    let identity_ok = env_id == e.env_id && label_id == e.label_id;
+    image_ok && providers_ok && policy_ok && template_ok && resources_ok && launch_ok && identity_ok
 }
 
 #[cfg(test)]
