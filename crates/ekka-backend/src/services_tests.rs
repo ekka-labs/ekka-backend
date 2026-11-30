@@ -123,3 +123,55 @@ fn the_argument_reads_back_as_the_same_list() {
     let back: Services = serde_json::from_str(&l.argument()).expect("reads back");
     assert_eq!(back, l);
 }
+
+/// A list whose argument is exactly `n` bytes: one service, the program, then
+/// arguments of plain letters (no escapes), the last one sized to fit.
+fn sized(n: usize) -> Services {
+    let mut command = vec!["/a".to_string()];
+    let size = |c: &Vec<String>| {
+        Services {
+            version: VERSION,
+            services: vec![Service {
+                name: "x1".into(),
+                command: c.clone(),
+                restart: Restart::Never,
+            }],
+        }
+        .argument()
+        .len()
+    };
+    // Each argument adds its length plus two quotes and a comma.
+    while size(&command) + 1024 + 3 <= n {
+        command.push("a".repeat(1024));
+    }
+    let rest = n - size(&command) - 3;
+    command.push("a".repeat(rest));
+    let s = Services {
+        version: VERSION,
+        services: vec![Service {
+            name: "x1".into(),
+            command,
+            restart: Restart::Never,
+        }],
+    };
+    assert_eq!(s.argument().len(), n, "sized exactly");
+    s
+}
+
+#[test]
+fn the_whole_list_holds_at_sixteen_kib_and_refuses_one_byte_more() {
+    assert!(sized(MAX_BYTES).check().is_ok(), "16,384 bytes");
+    assert!(sized(MAX_BYTES + 1).check().is_err(), "16,385 bytes");
+}
+
+/// The argument init receives, byte for byte. ekka-desk-init's own tests
+/// parse this same text and check the program and arguments it yields, so
+/// the two sides agree on quotes, backslashes and non-ASCII text.
+pub(crate) const INIT_FIXTURE: &str = r#"{"version":1,"services":[{"name":"x1","command":["/bin/sh","-c","echo \"a\\b\" 'c' $HOME é"],"restart":"always"}]}"#;
+
+#[test]
+fn the_argument_is_the_shared_init_fixture() {
+    let l = list(&one(&["/bin/sh", "-c", r#"echo "a\b" 'c' $HOME é"#]));
+    assert!(l.check().is_ok());
+    assert_eq!(l.argument(), INIT_FIXTURE);
+}

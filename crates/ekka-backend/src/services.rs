@@ -5,10 +5,10 @@
 //! file in the desk. OpenShell's own restart is set to never, because it replaces the whole desk; init restarts only
 //! the service that failed. A create with no services leaves the desk exactly as before.
 //!
-//! Who may choose them: whoever holds a token for the create. Govern signs the token for the exact body, services
-//! included, so nobody can swap them afterwards; the grant itself does not list services. A desk grant already lets
-//! its holder run code in the desk (jobs do), so a service adds no authority a desk grant did not give: it runs inside
-//! the approved image, under the approved policy, with the approved providers and limits, and nothing else.
+//! Who may choose them: whoever holds a token for the create. That is authority the CREATE grant gives: Govern signs
+//! the token for the exact body, services included, so nobody can swap them afterwards, and the grant itself does not
+//! list services. A service runs inside the approved image, under the approved policy, with the approved providers and
+//! limits, the same bounds a job on that desk runs in; the adapter does not check that the caller may also run jobs.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;

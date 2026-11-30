@@ -930,3 +930,17 @@ async fn a_services_desk_made_otherwise_than_asked_is_unknown() {
         assert_eq!(a.outcome, AnswerOutcome::Unknown, "{why}: {a:?}");
     }
 }
+
+/// A plain create sends no command and NVIDIA OpenShell stores none: a desk
+/// that comes back with one is `unknown`.
+#[tokio::test]
+async fn a_plain_desk_that_comes_back_with_a_command_is_unknown() {
+    let w = world().await;
+    w.gw.lock().unwrap().rewrite_created = Some(|sb| {
+        sb.spec.as_mut().unwrap().command = vec!["/bin/sh".into(), "-c".into(), "true".into()];
+    });
+    let a =
+        w.b.create(&admitted(), &create_body(json!({})), &crate::driver::Noted)
+            .await;
+    assert_eq!(a.outcome, AnswerOutcome::Unknown, "{a:?}");
+}

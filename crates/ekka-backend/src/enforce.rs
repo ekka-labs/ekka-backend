@@ -111,6 +111,11 @@ pub(crate) fn grant(v: Option<&Value>) -> Result<DeskConstraints, Code> {
 /// # Errors
 /// As above.
 pub(crate) fn body<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Code> {
+    // Every body the contract states is an object: an array, which a derived
+    // reader would take field by field, is not one.
+    if bytes.iter().find(|c| !c.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(Code::RequestInvalid);
+    }
     serde_json::from_slice(bytes).map_err(|e| {
         if e.to_string().contains("unknown field") {
             Code::FieldNotAllowed
@@ -125,6 +130,21 @@ pub(crate) fn body<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Co
 /// # Errors
 /// The limit that refused it.
 pub(crate) fn create(g: &DeskConstraints, b: &CreateBody) -> Result<Value, Code> {
+    // Only EKKA names a desk. Checked at admission: a create an older adapter
+    // admitted with the variable in its environment is re-checked by
+    // [`recheck`] and finishes as it was asked.
+    if b.environment.contains_key(DESK_ID_ENV) {
+        return Err(Code::FieldNotAllowed);
+    }
+    recheck(g, b)
+}
+
+/// Every rule of [`create`] but the one on `EKKA_DESK_ID` in the caller's
+/// environment: a recovered create, already admitted, is rebuilt with it.
+///
+/// # Errors
+/// The limit that refused it.
+pub(crate) fn recheck(g: &DeskConstraints, b: &CreateBody) -> Result<Value, Code> {
     if !crate::routes::plain_name(&b.name) {
         return Err(Code::RequestInvalid);
     }
@@ -152,9 +172,6 @@ pub(crate) fn create(g: &DeskConstraints, b: &CreateBody) -> Result<Value, Code>
     }
     if b.desk_id.as_deref().is_some_and(|d| !desk_id(d)) {
         return Err(Code::RequestInvalid);
-    }
-    if b.environment.contains_key(DESK_ID_ENV) {
-        return Err(Code::FieldNotAllowed);
     }
     for (k, v) in &b.environment {
         if !v.is_string() {
@@ -509,9 +526,13 @@ pub(crate) struct Expected<'a> {
     /// The exact main program when the create declared services; `None`:
     /// none was sent, and the gateway's own default stands.
     pub command: Option<Vec<String>>,
-    /// The desk's EKKA ID when the create carried one; `None`: the desk must
-    /// carry none, in its environment or on its label.
-    pub desk_id: Option<&'a str>,
+    /// `EKKA_DESK_ID` in the desk's environment as sent: from `desk_id`, or
+    /// from the caller's environment for a create an older adapter admitted.
+    /// `None`: the desk has none.
+    pub env_id: Option<&'a str>,
+    /// The `ekka.ai/desk-id` label as sent: only from `desk_id`. `None`: the
+    /// desk has none.
+    pub label_id: Option<&'a str>,
 }
 
 /// The POST-WRITE comparison: the sandbox the backend reports
@@ -551,9 +572,10 @@ pub(crate) fn result_matches(e: &Expected<'_>, sandbox: &Value) -> bool {
         None => held == crate::resources::Held::None,
     };
     // Declared services: exactly the main program sent, and the gateway never
-    // replaces the desk. None declared: no command was sent (the gateway's
-    // default stands) and the restart policy is the gateway's default, which it
-    // stores as never.
+    // replaces the desk. None declared: no command was sent, and NVIDIA
+    // OpenShell (v0.1.4) stores an omitted command empty, so the desk holds
+    // none; its restart policy is the gateway's default, stored as never (or
+    // unset, on a desk made before it was).
     let restart = &spec["restartPolicy"];
     let never = restart == "SANDBOX_RESTART_POLICY_NEVER" || restart == 1;
     let launch_ok = match &e.command {
@@ -564,13 +586,15 @@ pub(crate) fn result_matches(e: &Expected<'_>, sandbox: &Value) -> bool {
                 .and_then(|v| v);
             got.is_some_and(|g| g.iter().copied().eq(want.iter().map(String::as_str))) && never
         }
-        None => never || restart.is_null(),
+        None => {
+            spec["command"].as_array().is_none_or(Vec::is_empty) && (never || restart.is_null())
+        }
     };
     // The desk's EKKA ID, in its environment and on its label, exactly as sent,
     // and neither when none was.
     let env_id = spec["environment"][DESK_ID_ENV].as_str();
     let label_id = sandbox["metadata"]["labels"][DESK_ID_LABEL].as_str();
-    let identity_ok = env_id == e.desk_id && label_id == e.desk_id;
+    let identity_ok = env_id == e.env_id && label_id == e.label_id;
     image_ok && providers_ok && policy_ok && template_ok && resources_ok && launch_ok && identity_ok
 }
 

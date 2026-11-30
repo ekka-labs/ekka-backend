@@ -886,14 +886,7 @@ impl Backend {
             // The providers could not be read: still running, claim kept.
             Err(e) => (Err(e), false),
         };
-        let expected = enforce::Expected {
-            image: &body.image,
-            policy: &body.policy,
-            providers: &body.providers,
-            resources: body.resources,
-            command: body.services.as_ref().map(|s| s.main_command()),
-            desk_id: body.desk_id.as_deref(),
-        };
+        let expected = Self::expected(body);
         self.finish(
             a,
             name,
@@ -912,6 +905,25 @@ impl Backend {
             send.is_none(),
         )
         .await
+    }
+
+    /// What the desk a create made must hold, from the create as it was sent.
+    /// `EKKA_DESK_ID` comes from `desk_id`, or, for a create an older adapter
+    /// admitted, from the caller's environment; the label only from `desk_id`.
+    pub(crate) fn expected(body: &enforce::CreateBody) -> enforce::Expected<'_> {
+        enforce::Expected {
+            image: &body.image,
+            policy: &body.policy,
+            providers: &body.providers,
+            resources: body.resources,
+            command: body.services.as_ref().map(|s| s.main_command()),
+            env_id: body.desk_id.as_deref().or_else(|| {
+                body.environment
+                    .get(enforce::DESK_ID_ENV)
+                    .and_then(Value::as_str)
+            }),
+            label_id: body.desk_id.as_deref(),
+        }
     }
 
     /// What the grant approved for this create: from the grant when this
@@ -1430,7 +1442,7 @@ impl Backend {
                 // sends nothing (and its admission carries no grant).
                 let policy = enforce::grant(a.verified().grant.as_ref())
                     .ok()
-                    .and_then(|g| enforce::create(&g, &b).ok())
+                    .and_then(|g| enforce::recheck(&g, &b).ok())
                     .and_then(|p| message::<SandboxPolicy>(POLICY, &p));
                 self.create_send(a, &bearer, &b, policy, send).await
             }

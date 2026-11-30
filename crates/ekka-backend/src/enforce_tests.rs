@@ -508,7 +508,8 @@ fn a_resulting_desk_that_differs_from_the_request_does_not_match() {
         providers: &providers,
         resources: Some(LIMIT),
         command: None,
-        desk_id: None,
+        env_id: None,
+        label_id: None,
     };
     let made = || {
         json!({ "spec": { "template": { "image": IMAGE, "resources": { "limits": { "cpu": "2000m", "memory": "4096Mi" } } },
@@ -749,7 +750,8 @@ fn a_resulting_desk_carries_exactly_its_services_and_id() {
         providers: &providers,
         resources: Some(LIMIT),
         command: Some(cmd.clone()),
-        desk_id: Some(id),
+        env_id: Some(id),
+        label_id: Some(id),
     };
     let made = || {
         json!({ "metadata": { "labels": { DESK_ID_LABEL: id } },
@@ -803,21 +805,24 @@ fn a_resulting_desk_carries_exactly_its_services_and_id() {
         plant(&mut s);
         assert!(!result_matches(&e, &s), "{why}");
     }
-    // Neither asked: the gateway's default command and restart stand, and the
-    // desk carries no ID anywhere.
+    // Neither asked: no command (NVIDIA OpenShell stores an omitted one
+    // empty), the gateway's default restart, and no ID anywhere.
     let plain = Expected {
         command: None,
-        desk_id: None,
+        env_id: None,
+        label_id: None,
         ..e
     };
     let mut bare = made();
-    bare["spec"]["command"] = json!(["/bin/bash", "-l"]);
+    bare["spec"].as_object_mut().unwrap().remove("command");
     bare["spec"]["environment"] = json!({});
     bare["metadata"]["labels"] = json!({});
-    assert!(
-        result_matches(&plain, &bare),
-        "the gateway's default command"
-    );
+    assert!(result_matches(&plain, &bare), "no command");
+    let mut shell = bare.clone();
+    shell["spec"]["command"] = json!([]);
+    assert!(result_matches(&plain, &shell), "an empty command");
+    shell["spec"]["command"] = json!(["/bin/bash", "-l"]);
+    assert!(!result_matches(&plain, &shell), "a command nobody sent");
     bare["spec"]
         .as_object_mut()
         .unwrap()
@@ -834,4 +839,50 @@ fn a_resulting_desk_carries_exactly_its_services_and_id() {
         !result_matches(&plain, &bare),
         "a desk the gateway replaces"
     );
+}
+
+/// A create an older adapter admitted with `EKKA_DESK_ID` in the caller's
+/// environment (its grant allowed the key) still recovers: [`recheck`]
+/// rebuilds it, and its desk is compared with that value in the environment
+/// and no label. A new admission refuses the same body.
+#[test]
+fn a_create_admitted_before_the_reserved_name_still_recovers() {
+    let mut g = grant(Some(&crate::driver::tests::grant())).unwrap();
+    g.environment_keys.push(DESK_ID_ENV.to_string());
+    let id = "3f2b8c1e-9a4d-4e6f-8b2a-1c3d5e7f9a0b";
+    let b = crate::driver::tests::create_body(json!({ "environment": { DESK_ID_ENV: id } }));
+    assert_eq!(
+        create(&g, &b).err(),
+        Some(Code::FieldNotAllowed),
+        "a new admission"
+    );
+    assert!(
+        super::recheck(&g, &b).is_ok(),
+        "the recovery of an admitted one"
+    );
+    let e = crate::driver::Backend::expected(&b);
+    assert_eq!((e.env_id, e.label_id), (Some(id), None));
+    let desk = json!({ "metadata": { "labels": {} },
+        "spec": { "template": { "image": b.image, "resources": { "limits": { "cpu": "2000m", "memory": "4096Mi" } } },
+                  "providers": ["github"], "policy": b.policy, "environment": { DESK_ID_ENV: id } } });
+    assert!(result_matches(&e, &desk), "as the older adapter made it");
+    let mut labelled = desk.clone();
+    labelled["metadata"]["labels"][DESK_ID_LABEL] = json!(id);
+    assert!(!result_matches(&e, &labelled), "a label it never sent");
+}
+
+/// A body the contract states is an object: an array, which a derived reader
+/// would take field by field, is refused.
+#[test]
+fn a_body_that_is_not_an_object_is_refused() {
+    let positional = json!(["code-desk", IMAGE, {}, ["github"]]).to_string();
+    assert_eq!(
+        body::<CreateBody>(positional.as_bytes()).err(),
+        Some(Code::RequestInvalid)
+    );
+    assert_eq!(
+        body::<CreateBody>(b"  null").err(),
+        Some(Code::RequestInvalid)
+    );
+    assert_eq!(body::<CreateBody>(b"").err(), Some(Code::RequestInvalid));
 }
