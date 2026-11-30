@@ -111,11 +111,6 @@ pub(crate) fn grant(v: Option<&Value>) -> Result<DeskConstraints, Code> {
 /// # Errors
 /// As above.
 pub(crate) fn body<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Code> {
-    // Every body the contract states is an object: an array, which a derived
-    // reader would take field by field, is not one.
-    if bytes.iter().find(|c| !c.is_ascii_whitespace()) != Some(&b'{') {
-        return Err(Code::RequestInvalid);
-    }
     serde_json::from_slice(bytes).map_err(|e| {
         if e.to_string().contains("unknown field") {
             Code::FieldNotAllowed
@@ -123,6 +118,20 @@ pub(crate) fn body<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Co
             Code::RequestInvalid
         }
     })
+}
+
+/// A NEW request's body: [`body`], and an object, as every body the contract
+/// states is. A derived reader would also take an array field by field; a new
+/// request is refused it. A recorded body is read with [`body`] alone, as the
+/// adapter that admitted it read it.
+///
+/// # Errors
+/// As [`body`]; not an object: `REQUEST_INVALID`.
+pub(crate) fn request<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Code> {
+    if bytes.iter().find(|c| !c.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(Code::RequestInvalid);
+    }
+    body(bytes)
 }
 
 /// A create, before the backend is called.

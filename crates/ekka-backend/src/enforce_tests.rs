@@ -871,18 +871,34 @@ fn a_create_admitted_before_the_reserved_name_still_recovers() {
     assert!(!result_matches(&e, &labelled), "a label it never sent");
 }
 
-/// A body the contract states is an object: an array, which a derived reader
-/// would take field by field, is refused.
+/// A new request's body is an object: an array, which a derived reader would
+/// take field by field, is refused. A body an older adapter admitted and
+/// recorded in that shape still reads, so its recovery can settle it.
 #[test]
-fn a_body_that_is_not_an_object_is_refused() {
-    let positional = json!(["code-desk", IMAGE, {}, ["github"]]).to_string();
+fn a_new_body_that_is_not_an_object_is_refused_but_a_recorded_one_still_reads() {
+    let b = crate::driver::tests::create_body(json!({}));
+    let positional = json!([b.name, b.image, b.policy, b.providers, {}, null,
+        { "cpu_millicores": 2000, "memory_mib": 4096 }])
+    .to_string();
     assert_eq!(
-        body::<CreateBody>(positional.as_bytes()).err(),
+        super::request::<CreateBody>(positional.as_bytes()).err(),
         Some(Code::RequestInvalid)
     );
     assert_eq!(
-        body::<CreateBody>(b"  null").err(),
+        super::request::<CreateBody>(b"  null").err(),
         Some(Code::RequestInvalid)
     );
-    assert_eq!(body::<CreateBody>(b"").err(), Some(Code::RequestInvalid));
+    assert_eq!(
+        super::request::<CreateBody>(b"").err(),
+        Some(Code::RequestInvalid)
+    );
+    let recorded =
+        body::<CreateBody>(positional.as_bytes()).expect("a recorded positional create reads");
+    assert_eq!(recorded.name, "code-desk");
+    let object = serde_json::to_vec(
+        &json!({ "name": "code-desk", "image": IMAGE, "policy": policy(),
+        "providers": ["github"], "resources": { "cpu_millicores": 2000, "memory_mib": 4096 } }),
+    )
+    .unwrap();
+    assert!(super::request::<CreateBody>(&object).is_ok());
 }
