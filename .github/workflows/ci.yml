@@ -7,8 +7,9 @@ name: ci
 # attaches an SBOM attestation with a THROWAWAY key made in the job, then
 # verifies both. Keyless signing is the release's alone: it writes an entry to
 # Sigstore's public transparency log, which a pull request must not do. The
-# macos job does the same for the Mac archive: it builds and packs it with the
-# release's own script, then signs and verifies it with a throwaway key.
+# image job also packs each Linux archive from the image it built, and the
+# macos job builds and packs the Mac archive, each with the release's own
+# script, then signs and verifies it with a throwaway key.
 
 on:
   pull_request:
@@ -68,7 +69,7 @@ jobs:
           grep -q '^test result: ok\. 1 passed' "$RUNNER_TEMP/other-user.log" \
             || { echo "::error::the other-user test did not run"; exit 1; }
       - name: The release archive builds, packs and runs
-        run: bash ci/macos-archive.sh "$RUNNER_TEMP/dist"
+        run: bash ci/release-archive.sh "$RUNNER_TEMP/dist"
       - uses: sigstore/cosign-installer@d58896d6a1865668819e1d91763c7751a165e159  # v3.9.2
         with:
           cosign-release: 'v2.4.1'
@@ -142,8 +143,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { platform: linux/amd64, arch: amd64, os: ubuntu-24.04 }
-          - { platform: linux/arm64, arch: arm64, os: ubuntu-24.04-arm }
+          - { platform: linux/amd64, arch: amd64, os: ubuntu-24.04, target: x86_64-unknown-linux-musl }
+          - { platform: linux/arm64, arch: arm64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
     name: image (${{ matrix.platform }})
     runs-on: ${{ matrix.os }}
     services:
@@ -187,6 +188,10 @@ jobs:
           echo "$out"
           version="$(awk -F'"' '/^version *=/ {print $2; exit}' Cargo.toml)"
           [[ "$out" == "ekka-backend $version (contract ekka.backend.v1)" ]]
+      - name: The release archive packs from the image and runs
+        env:
+          REF: ${{ steps.build.outputs.ref }}
+        run: bash ci/release-archive.sh "$RUNNER_TEMP/dist" "$REF"
       - uses: anchore/sbom-action@da167eac915b4e86f08b264dbdbc867b61be6f0c  # v0.20.5
         with:
           image: ${{ steps.build.outputs.ref }}
@@ -197,6 +202,7 @@ jobs:
         env:
           COSIGN_PASSWORD: ""
           REF: ${{ steps.build.outputs.ref }}
+          ARCHIVE: ${{ runner.temp }}/dist/ekka-backend-${{ matrix.target }}.tar.gz
         run: |
           set -euo pipefail
           cosign generate-key-pair
@@ -208,3 +214,6 @@ jobs:
           cosign verify-attestation --key cosign.pub --insecure-ignore-tlog --allow-insecure-registry \
             --type spdxjson "$ref" > /dev/null
           echo "signed, attested and verified: $ref"
+          cosign sign-blob --yes --key cosign.key --tlog-upload=false --bundle "$ARCHIVE.cosign.bundle" "$ARCHIVE"
+          cosign verify-blob --key cosign.pub --insecure-ignore-tlog --bundle "$ARCHIVE.cosign.bundle" "$ARCHIVE"
+          echo "signed and verified: $ARCHIVE"

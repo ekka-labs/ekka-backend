@@ -1,7 +1,10 @@
 name: release
 
-# Publish the adapter image for a version tag (v1.2.3), for linux/amd64 and
-# linux/arm64. Each platform is built and smoke tested on a runner of its own
+# Publish the adapter for a version tag (v1.2.3): one image for linux/amd64 and
+# linux/arm64, and an archive for each of Linux on x86_64, Linux on aarch64 and
+# Apple silicon Macs.
+#
+# The image. Each platform is built and smoke tested on a runner of its own
 # processor type (nothing is emulated) and pushed by digest. Then one job joins
 # the two into a multi-platform index, names it by the digest the joining
 # command reports and by nothing else, checks it, signs the index and each
@@ -25,21 +28,28 @@ name: release
 #     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
 #     ghcr.io/ekka-labs/ekka-backend@sha256:<digest>
 #
-# The adapter for Apple silicon Macs (aarch64-apple-darwin) is an archive, not
-# an image. It is built natively on an Apple silicon runner by
-# ci/macos-archive.sh, the script CI runs on every pull request, with its
-# SHA-256 in ekka-backend-checksums-sha256.txt. Once the images are published,
-# one job signs the archive keyless with the same identity (a cosign bundle
-# beside it) and verifies it; it cannot write to the repository. Then a last
-# job, the only one that can, attaches the archive, its bundle and the
-# checksum file to the GitHub release for the tag. If the Mac jobs stop, the
+# The archives, for a machine that runs the adapter without Docker:
+#   ekka-backend-x86_64-unknown-linux-musl.tar.gz   Linux on x86_64
+#   ekka-backend-aarch64-unknown-linux-musl.tar.gz  Linux on aarch64 (arm64)
+#   ekka-backend-aarch64-apple-darwin.tar.gz        Apple silicon Macs
+# Each holds ekka-backend, LICENSE, NOTICE and THIRD-PARTY-NOTICES.md, packed
+# and checked by ci/release-archive.sh, the script CI runs on every pull
+# request. A Linux archive is packed in the build job, after the platform image
+# is pushed and checked, from that image on the same runner: its ekka-backend is
+# byte for byte the static musl program the image runs. The Mac archive is
+# built natively on an Apple silicon runner. Once the images are published, one
+# job joins the archives' SHA-256 lines into ekka-backend-checksums-sha256.txt,
+# signs each archive keyless with the same identity (a cosign bundle beside
+# it) and verifies it; it cannot write to the repository. Then a last job, the
+# only one that can, attaches the archives, their bundles and the checksum file
+# to the GitHub release for the tag. If those jobs or the Mac build stop, the
 # images are already published and there is no GitHub release; re-run the
-# failed jobs. Verify the archive with:
+# failed jobs. Verify an archive with:
 #   cosign verify-blob \
-#     --bundle ekka-backend-aarch64-apple-darwin.tar.gz.cosign.bundle \
+#     --bundle ekka-backend-<target>.tar.gz.cosign.bundle \
 #     --certificate-identity-regexp '^https://github\.com/ekka-labs/ekka-backend/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$' \
 #     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-#     ekka-backend-aarch64-apple-darwin.tar.gz
+#     ekka-backend-<target>.tar.gz
 
 on:
   push:
@@ -56,6 +66,10 @@ env:
   # The one place the registry is named.
   REGISTRY: ghcr.io/ekka-labs
   IMAGE_NAME: ekka-backend
+  # Every archive a release publishes, ekka-backend-<target>.tar.gz, in the
+  # order the checksum file lists them. The build and build-macos jobs make one
+  # each.
+  ARCHIVE_TARGETS: x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-darwin
 
 jobs:
   build:
@@ -63,8 +77,8 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - { platform: linux/amd64, arch: amd64, os: ubuntu-24.04 }
-          - { platform: linux/arm64, arch: arm64, os: ubuntu-24.04-arm }
+          - { platform: linux/amd64, arch: amd64, os: ubuntu-24.04, target: x86_64-unknown-linux-musl }
+          - { platform: linux/arm64, arch: arm64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -121,6 +135,20 @@ jobs:
           echo "$out"
           [[ "$out" == "ekka-backend ${TAG#v} (contract ekka.backend.v1)" ]]
 
+      - name: Pack this platform's archive from the pushed image
+        # The ekka-backend inside the image just checked, packed by the script
+        # that packs the Mac archive and that CI runs on every pull request. It
+        # stops unless the program is a static executable for this runner that
+        # answers --version with this version, and the archive holds it and the
+        # license files and nothing else.
+        env:
+          REF: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.push.outputs.digest }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          bash ci/release-archive.sh archive "$REF"
+          [[ -s "archive/ekka-backend-$TARGET.tar.gz" ]] || { echo "::error::no archive for $TARGET"; exit 1; }
+
       - uses: anchore/sbom-action@da167eac915b4e86f08b264dbdbc867b61be6f0c  # v0.20.5
         with:
           image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.push.outputs.digest }}
@@ -142,6 +170,13 @@ jobs:
         with:
           name: image-${{ matrix.arch }}
           path: out/
+          if-no-files-found: error
+          retention-days: 1
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: archive-${{ matrix.target }}
+          path: archive/
           if-no-files-found: error
           retention-days: 1
 
@@ -269,20 +304,22 @@ jobs:
         # Stops unless the build is an arm64 Mac executable that answers
         # --version with this version, and the archive holds it and the
         # license files and nothing else.
-        run: bash ci/macos-archive.sh out
+        run: bash ci/release-archive.sh archive
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
-          name: macos-arm64
-          path: out/
+          name: archive-aarch64-apple-darwin
+          path: archive/
           if-no-files-found: error
           retention-days: 1
 
-  sign-macos:
-    # After the images are published: sign the archive keyless with the
-    # identity the images carry, and verify it with the identity an installer
-    # pins. This job can sign but cannot write to the repository.
-    needs: [build-macos, publish]
+  sign-archives:
+    # After the images are published: join the archives' SHA-256 lines into
+    # the one checksum file, check each archive against the line its build job
+    # wrote, sign each keyless with the identity the images carry, and verify
+    # each with the identity an installer pins. This job can sign but cannot
+    # write to the repository.
+    needs: [build, build-macos, publish]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -295,69 +332,101 @@ jobs:
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:
-          name: macos-arm64
+          pattern: archive-*
           path: in
+          merge-multiple: true
 
-      - name: Sign the archive keyless and verify it
+      - name: Join the checksums, then sign each archive keyless and verify it
         env:
-          ARCHIVE: ekka-backend-aarch64-apple-darwin.tar.gz
+          SUMS: ekka-backend-checksums-sha256.txt
           IDENTITY: ^https://github\.com/${{ github.repository }}/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$
           ISSUER: https://token.actions.githubusercontent.com
         run: |
           set -euo pipefail
-          cd in
-          # The archive is the one the build job checked.
-          sha256sum -c ekka-backend-checksums-sha256.txt
-          cosign sign-blob --yes --bundle "$ARCHIVE.cosign.bundle" "$ARCHIVE"
-          cosign verify-blob --bundle "$ARCHIVE.cosign.bundle" \
-            --certificate-identity-regexp "$IDENTITY" --certificate-oidc-issuer "$ISSUER" "$ARCHIVE"
+          # The build jobs handed over each archive and its checksum line, and nothing else.
+          got="$(find in -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort | paste -sd ' ' -)"
+          want="$(for t in $ARCHIVE_TARGETS; do printf 'ekka-backend-%s.tar.gz\nekka-backend-%s.tar.gz.sha256\n' "$t" "$t"; done \
+            | LC_ALL=C sort | paste -sd ' ' -)"
+          [[ "$got" == "$want" ]] || { echo "::error::the build jobs handed over '$got', not '$want'"; exit 1; }
+          mkdir release
+          line_re='^[0-9a-f]{64}  (.+)$'
+          for t in $ARCHIVE_TARGETS; do
+            archive="ekka-backend-$t.tar.gz"
+            # One line, `<sha256>  <archive>`, naming its own archive.
+            [[ "$(wc -l < "in/$archive.sha256")" -eq 1 ]] || { echo "::error::$archive.sha256 is not one line"; exit 1; }
+            line="$(cat "in/$archive.sha256")"
+            [[ "$line" =~ $line_re && "${BASH_REMATCH[1]}" == "$archive" ]] \
+              || { echo "::error::$archive.sha256 is not '<sha256>  $archive'"; exit 1; }
+            echo "$line" >> "release/$SUMS"
+            cp "in/$archive" release/
+          done
+          cd release
+          # Each archive is the one its build job checked.
+          sha256sum -c "$SUMS"
+          for t in $ARCHIVE_TARGETS; do
+            archive="ekka-backend-$t.tar.gz"
+            cosign sign-blob --yes --bundle "$archive.cosign.bundle" "$archive"
+            cosign verify-blob --bundle "$archive.cosign.bundle" \
+              --certificate-identity-regexp "$IDENTITY" --certificate-oidc-issuer "$ISSUER" "$archive"
+          done
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
-          name: macos-arm64-signed
-          path: in/
+          name: archives-signed
+          path: release/
           if-no-files-found: error
           retention-days: 1
 
-  release-macos:
-    # Last: the GitHub release for the tag, with the signed archive, its bundle
-    # and the checksum file. The only job that can write to the repository; it
-    # runs GitHub's own download action and the gh CLI, nothing else.
-    needs: sign-macos
+  release:
+    # Last: the GitHub release for the tag, with the signed archives, their
+    # bundles and the checksum file. The only job that can write to the
+    # repository; it runs GitHub's own download action and the gh CLI, nothing
+    # else.
+    needs: sign-archives
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:
-          name: macos-arm64-signed
+          name: archives-signed
           path: in
 
-      - name: Create the GitHub release with the Mac archive
+      - name: Create the GitHub release with the archives
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
           IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          ARCHIVE: ekka-backend-aarch64-apple-darwin.tar.gz
           SUMS: ekka-backend-checksums-sha256.txt
         run: |
           set -euo pipefail
           cd in
           sha256sum -c "$SUMS"
-          [[ -s "$ARCHIVE.cosign.bundle" ]] || { echo "::error::no signature bundle for $ARCHIVE"; exit 1; }
-          archive_sha="$(sha256sum < "$ARCHIVE" | cut -c1-64)"
-          binary_sha="$(tar -xzOf "$ARCHIVE" ekka-backend | sha256sum | cut -c1-64)"
-          printf '%s\n' \
-            "ekka-backend ${TAG#v}." \
-            "" \
-            "Linux (linux/amd64 and linux/arm64): the image $IMAGE:$TAG. Pin its index digest, not the tag; docker buildx imagetools inspect $IMAGE:$TAG shows it." \
-            "" \
-            "Apple silicon Macs (aarch64-apple-darwin): $ARCHIVE, SHA-256 $archive_sha. The ekka-backend binary in it has SHA-256 $binary_sha. $ARCHIVE.cosign.bundle is its keyless signature from this repository's release workflow." \
-            "" \
-            "The README's \"How to verify a release\" shows how to check both." > ../notes.md
+          notes=("ekka-backend ${TAG#v}." ""
+            "Linux (linux/amd64 and linux/arm64): the image $IMAGE:$TAG. Pin its index digest, not the tag; docker buildx imagetools inspect $IMAGE:$TAG shows it." "")
+          assets=(); summary=()
+          for target in $ARCHIVE_TARGETS; do
+            case "$target" in
+              x86_64-unknown-linux-musl) what="Linux on x86_64"; also=" It is static, the program the linux/amd64 image runs." ;;
+              aarch64-unknown-linux-musl) what="Linux on aarch64 (arm64)"; also=" It is static, the program the linux/arm64 image runs." ;;
+              aarch64-apple-darwin) what="Apple silicon Macs"; also="" ;;
+              *) echo "::error::no release note for $target"; exit 1 ;;
+            esac
+            archive="ekka-backend-$target.tar.gz"
+            [[ -s "$archive.cosign.bundle" ]] || { echo "::error::no signature bundle for $archive"; exit 1; }
+            archive_sha="$(sha256sum < "$archive" | cut -c1-64)"
+            binary_sha="$(tar -xzOf "$archive" ekka-backend | sha256sum | cut -c1-64)"
+            notes+=("$what ($target): $archive, SHA-256 $archive_sha. The ekka-backend binary in it has SHA-256 $binary_sha.$also $archive.cosign.bundle is its keyless signature from this repository's release workflow." "")
+            assets+=("$archive" "$archive.cosign.bundle")
+            summary+=("$archive" "  archive sha256: $archive_sha" "  ekka-backend sha256: $binary_sha")
+          done
+          notes+=("$SUMS lists the SHA-256 of each archive. The README's \"How to verify a release\" shows how to check the image and each archive.")
+          # Exactly the files this release publishes, nothing else.
+          got="$(find . -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort | paste -sd ' ' -)"
+          want="$(printf '%s\n' "${assets[@]}" "$SUMS" | LC_ALL=C sort | paste -sd ' ' -)"
+          [[ "$got" == "$want" ]] || { echo "::error::the signing job handed over '$got', not '$want'"; exit 1; }
+          printf '%s\n' "${notes[@]}" > ../notes.md
           gh release create "$TAG" --repo "$REPO" --verify-tag --title "$TAG" --notes-file ../notes.md \
-            "$ARCHIVE" "$ARCHIVE.cosign.bundle" "$SUMS"
-          { echo "GitHub release $TAG: $ARCHIVE"
-            echo "  archive sha256: $archive_sha"
-            echo "  ekka-backend sha256: $binary_sha"; } | tee -a "$GITHUB_STEP_SUMMARY"
+            "${assets[@]}" "$SUMS"
+          { echo "GitHub release $TAG:"; printf '%s\n' "${summary[@]}"; } | tee -a "$GITHUB_STEP_SUMMARY"
