@@ -1,0 +1,10 @@
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "runner_desk_stop_claim",
+  "params": {
+    "desk": "code-desk",
+    "operation_id": "3f1c2a9e-5b7d-4e2a-9c1b-7d6e5f4a3b2c",
+    "call_id": "0b3d5f7a-1c2e-4a6b-8d9f-0e1a2b3c4d5e/call_desk/5c1e9a2b-7d3f-4e8a-9b0c-1d2e3f4a5b6c"
+  }
+}

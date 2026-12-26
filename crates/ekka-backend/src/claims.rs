@@ -1,5 +1,5 @@
 //! The adapter's claim on a desk at the Enclave (contracts
-//! `backend/desk-claim.v1`): before a change the adapter claims the
+//! `backend/desk-claim.v1`, and v2 for the stop of a held desk): before a change the adapter claims the
 //! desk, after it releases it, so a change and a job never run on one desk at
 //! once.
 //!
@@ -229,6 +229,37 @@ impl Claims {
                     .map(str::to_string)
                     .collect()
             }))
+    }
+
+    /// Claim the STOP of `desk` while an interrupted job holds it (contracts
+    /// `desk-claim.v2`). The job keeps its hold. `call_id` is the call's own
+    /// operation id header: the Enclave looks it up among the signed stops it
+    /// is sending, so this claim cannot be had for anything else. Returns the
+    /// one sandbox id that may be stopped.
+    ///
+    /// # Errors
+    /// The Enclave's refusal, `REFUSED` from one that does not know the
+    /// method, or why it could not be asked.
+    pub async fn stop_claim(
+        &self,
+        desk: &str,
+        request_id: &str,
+        call_id: &str,
+    ) -> Result<String, ClaimError> {
+        const METHOD: &str = "runner_desk_stop_claim";
+        let r = self
+            .call(
+                METHOD,
+                json!({ "desk": desk, "operation_id": request_id, "call_id": call_id }),
+            )
+            .await?;
+        match (
+            r.get("claimed"),
+            r.get("sandbox_id").and_then(Value::as_str),
+        ) {
+            (Some(Value::Bool(true)), Some(id)) if !id.is_empty() => Ok(id.to_string()),
+            _ => Err(ClaimError::Unavailable(format!("{METHOD}: not claimed"))),
+        }
     }
 
     /// Release `desk` with the change's outcome, and its read-back after a

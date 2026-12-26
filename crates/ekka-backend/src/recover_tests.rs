@@ -1809,3 +1809,6 @@ async fn a_start_recorded_without_its_limit_is_never_settled_ready_by_a_marker()
         r.answer_of(&rid(1))
     );
 }
+
+#[path = "recover_held_stop_tests.rs"]
+mod held_stop;

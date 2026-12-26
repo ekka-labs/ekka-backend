@@ -107,6 +107,10 @@ pub struct State {
     /// A setting update answers OK and changes nothing: a gateway whose
     /// read-back is not what it was asked.
     pub ignore_settings: bool,
+    /// The step hook is not registered. As the real gateway: a start of a
+    /// desk whose policy names it is taken and never ends, and only
+    /// GetSandboxConfig says why.
+    pub no_step_hook: bool,
     /// Each sandbox's draft policy chunks, by name.
     pub drafts: BTreeMap<String, Vec<openshell_proto::openshell::v1::PolicyChunk>>,
     /// Each sandbox's draft decision history, by name.

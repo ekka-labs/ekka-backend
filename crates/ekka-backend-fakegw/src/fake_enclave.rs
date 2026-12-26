@@ -22,6 +22,16 @@ pub struct Enclave {
     pub required: BTreeMap<String, Vec<String>>,
     /// Desks a job holds.
     pub busy: BTreeSet<String>,
+    /// The sandbox id an interrupted job of a `busy` desk was admitted on: a
+    /// stop of it can be claimed. A `busy` desk not here answers
+    /// `HOLD_NOT_PROVEN`.
+    pub interrupted: BTreeMap<String, String>,
+    /// Stops of held desks open now, by operation id.
+    pub stops: BTreeMap<String, String>,
+    /// An Enclave older than `desk-claim.v2`: it does not know the stop claim.
+    pub no_stop_claim: bool,
+    /// Take the stop claim and lose its answer.
+    pub lose_stop_answer: bool,
     /// The claim answer leaves `required_providers` out.
     pub omit_required: bool,
     /// Desks a change holds now, by operation id.
@@ -82,11 +92,45 @@ fn answer(st: &Shared, req: &Value) -> Value {
             }
             r
         }
+        Some("runner_desk_stop_claim") => {
+            let refuse = |code: i64, message: String| json!({ "jsonrpc": "2.0", "id": req["id"], "error": { "code": code, "message": message } });
+            if s.no_stop_claim {
+                return refuse(-32601, "Method not found".into());
+            }
+            if s.stops.get(&desk).is_some_and(|o| *o != op) {
+                return refuse(-32000, format!("DESK_BUSY: '{desk}' is being stopped"));
+            }
+            let Some(id) = s.interrupted.get(&desk).cloned() else {
+                return refuse(-32000, "HOLD_NOT_PROVEN: its records do not agree".into());
+            };
+            s.stops.insert(desk, op);
+            if s.lose_stop_answer {
+                return Value::Null;
+            }
+            json!({ "claimed": true, "sandbox_id": id, "held_attempts": ["attempt-1"] })
+        }
         Some("runner_desk_release") => {
             if !s.release_refusals.is_empty() {
                 let message = s.release_refusals.remove(0);
                 return json!({ "jsonrpc": "2.0", "id": req["id"], "error": { "code": -32000,
                     "message": message } });
+            }
+            // A stop claim ends beside the job's hold, as the Enclave ends it.
+            if s.stops.get(&desk) == Some(&op) {
+                if p["outcome"] == "ready"
+                    && p["read_back"]["sandbox_id"].as_str()
+                        != s.interrupted.get(&desk).map(String::as_str)
+                {
+                    return json!({ "jsonrpc": "2.0", "id": req["id"], "error": { "code": -32000,
+                        "message": "READ_BACK_MISMATCH: another sandbox" } });
+                }
+                s.stops.remove(&desk);
+                return json!({ "jsonrpc": "2.0", "id": req["id"],
+                    "result": { "released": "stop_ended_job_holds" } });
+            }
+            if s.busy.contains(&desk) {
+                return json!({ "jsonrpc": "2.0", "id": req["id"], "error": { "code": -32000,
+                    "message": format!("DESK_BUSY: desk '{desk}' is held by 'attempt-1'") } });
             }
             if s.held.get(&desk) != Some(&op) {
                 return json!({ "jsonrpc": "2.0", "id": req["id"], "error": { "code": -32000,

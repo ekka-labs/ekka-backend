@@ -35,6 +35,7 @@ mod health;
 mod normalize;
 mod ops;
 mod permits;
+mod protected;
 mod provider_credentials;
 mod provider_info;
 mod providers;

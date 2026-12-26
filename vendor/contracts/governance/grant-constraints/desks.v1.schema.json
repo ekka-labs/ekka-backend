@@ -80,7 +80,7 @@
             "type": "string",
             "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$"
           },
-          "description": "Unused since 0.65.0: a create carries no repository (repositories reach a desk through a setup plan), so nothing reads this limit. It stays required so every grant written before stays valid; write []."
+          "description": "The exact hosts a desk create may clone from. Govern admits a create's repository (repo_clones) only when its host is listed, else refuses it CONSTRAINT_REPO_HOSTS; the Enclave then clones only when the profile of the provider the repository names lists that exact host and no other provider of the desk can reach it by its profile's endpoints; which credential Git receives is still chosen by host inside the desk. Empty allows no clone at all: list each host desks may clone from, for example [\"github.com\"]. Host-wide: any repository on a listed host is eligible."
         },
         "policy_baseline": {
           "type": "object",

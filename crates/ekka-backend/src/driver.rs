@@ -31,7 +31,8 @@ pub(crate) mod provider_connect;
 
 use openshell_proto::openshell::sandbox::v1::SandboxPolicy;
 use openshell_proto::openshell::v1::{
-    CreateSandboxRequest, Sandbox, SandboxPhase, SandboxRestartPolicy, SandboxSpec, SandboxTemplate,
+    CreateSandboxRequest, ProviderProfile, Sandbox, SandboxPhase, SandboxRestartPolicy,
+    SandboxSpec, SandboxTemplate,
 };
 use serde_json::Value;
 
@@ -41,6 +42,7 @@ use crate::desk_pass::PassError;
 use crate::enforce;
 use crate::gateway::{Gateway, GatewayError};
 use crate::normalize::{message, message_digest, message_json, POLICY};
+use crate::protected;
 use crate::providers;
 use crate::signin::{Bearer, SignIn, SignInError};
 use crate::store::PendingRelease;
@@ -136,8 +138,9 @@ fn refused(code: Code) -> Answer {
 /// acts. Each says whether it was written: an unwritten note sends
 /// nothing.
 pub trait Notes: Send + Sync {
-    /// The desk's backend id, before a delete is sent (once the desk is
-    /// gone it cannot be read).
+    /// The one backend id this change may act on: before a delete is sent
+    /// (once the desk is gone it cannot be read), and before the stop of a
+    /// held desk.
     fn backend_id(&self, id: &str) -> bool;
     /// That this change is about to be sent: only after its claim and every
     /// check passed, right before the gateway call. A record with no send
@@ -448,8 +451,9 @@ impl Backend {
     /// One release, read the way a retry must read it.
     ///
     /// - Done: the Enclave released it, or answers that this change no longer
-    ///   holds the desk (`DESK_NOT_HELD`, `DESK_HELD_BY_ANOTHER`: an earlier
-    ///   release went through and its answer was lost).
+    ///   holds the desk (`DESK_NOT_HELD`, `DESK_HELD_BY_ANOTHER`, or
+    ///   `DESK_BUSY` when a job does: an earlier release went through and its
+    ///   answer was lost, or a stop of a held desk was never claimed).
     /// - A refusal that a retry would only repeat (`READ_BACK_MISMATCH`,
     ///   `READ_BACK_REQUIRED`) is released `unknown` instead: the desk stays
     ///   held, marked for a person, and is never retried forever.
@@ -464,7 +468,9 @@ impl Backend {
         match self.claims.release(desk, request_id, outcome, rb).await {
             Ok(_) => Release::Done,
             Err(ClaimError::Refused(code))
-                if code == "DESK_NOT_HELD" || code == "DESK_HELD_BY_ANOTHER" =>
+                if code == "DESK_NOT_HELD"
+                    || code == "DESK_HELD_BY_ANOTHER"
+                    || code == "DESK_BUSY" =>
             {
                 tracing::info!(desk, request_id, code, "deskAlreadyReleased");
                 Release::Done
@@ -728,15 +734,12 @@ impl Backend {
             Ok(g) => g,
             Err(code) => return refused(code),
         };
-        let Some(policy) = enforce::create(&grant, body)
-            .ok()
-            .and_then(|p| message::<SandboxPolicy>(POLICY, &p))
-        else {
-            return refused(
-                enforce::create(&grant, body)
-                    .err()
-                    .unwrap_or(Code::RequestInvalid),
-            );
+        let asked = match enforce::create(&grant, body) {
+            Ok(p) => p,
+            Err(code) => return refused(code),
+        };
+        let Some(policy) = message::<SandboxPolicy>(POLICY, &asked) else {
+            return refused(Code::RequestInvalid);
         };
         let bearer = match self.bearer(a).await {
             Ok(b) => b,
@@ -745,16 +748,16 @@ impl Backend {
         // Each provider's configuration, as the gateway holds it now, must
         // be the one the grant pins, by the function `ekka-backend digest
         // provider` prints for the kit, so the two never disagree.
-        for p in &body.providers {
-            let got = match providers::read(&self.gateway, &bearer, p).await {
-                Ok((rec, prof)) => providers::config_digest(p, &rec, &prof).ok(),
-                Err((providers::Miss::Gateway(e), _)) if e != GatewayError::NotFound => {
-                    return self.read_failed(&e)
+        let pins = Some(&grant.provider_config_digests);
+        match self.profiles(&bearer, &body.providers, pins).await {
+            Err(e) => return self.read_failed(&e),
+            Ok(None) => return refused(Code::ConstraintProviderConfigDigests),
+            Ok(Some(profiles)) => {
+                if protected::hooked(&asked) {
+                    if let Err(code) = protected::covers(&asked, &profiles) {
+                        return refused(code);
+                    }
                 }
-                Err(_) => None,
-            };
-            if got.is_none() || got.as_ref() != grant.provider_config_digests.get(p) {
-                return refused(Code::ConstraintProviderConfigDigests);
             }
         }
         if let Err(answer) = self.claim(a, &body.name).await {
@@ -960,23 +963,38 @@ impl Backend {
         names: &[String],
         pins: Option<&std::collections::BTreeMap<String, String>>,
     ) -> Result<bool, GatewayError> {
-        let Some(pins) = pins else {
+        if pins.is_none() {
             return Ok(false);
-        };
+        }
+        Ok(self.profiles(bearer, names, pins).await?.is_some())
+    }
+
+    /// The profile the gateway applies for each of `names` now; `None` when
+    /// one is not there, or its configuration is not the one `pins` approves.
+    /// No pins: whatever the gateway holds.
+    async fn profiles(
+        &self,
+        bearer: &Bearer,
+        names: &[String],
+        pins: Option<&std::collections::BTreeMap<String, String>>,
+    ) -> Result<Option<Vec<ProviderProfile>>, GatewayError> {
+        let mut found = Vec::with_capacity(names.len());
         for p in names {
-            let now = match providers::read(&self.gateway, bearer, p).await {
-                Ok((rec, prof)) => providers::config_digest(p, &rec, &prof).ok(),
+            let (rec, profile) = match providers::read(&self.gateway, bearer, p).await {
+                Ok(read) => read,
                 Err((providers::Miss::Gateway(e), _)) if e != GatewayError::NotFound => {
                     return Err(e)
                 }
-                Err(_) => None,
+                Err(_) => return Ok(None),
             };
-            if now.is_none() || now.as_ref() != pins.get(p) {
-                tracing::warn!(provider = %p, "providerChangedDuringCreate");
-                return Ok(false);
+            let now = providers::config_digest(p, &rec, &profile).ok();
+            if now.is_none() || pins.is_some_and(|pins| now.as_ref() != pins.get(p)) {
+                tracing::warn!(provider = %p, "providerNotTheApprovedOne");
+                return Ok(None);
             }
+            found.push(profile);
         }
-        Ok(true)
+        Ok(Some(found))
     }
 
     /// `delete`. The desk's id is read first and handed to `note` (the
@@ -1069,11 +1087,52 @@ impl Backend {
             Ok(b) => b,
             Err(answer) => return answer,
         };
-        if let Err(answer) = self.claim(a, name).await {
-            return answer;
-        }
-        self.stop_or_start_send(a, &bearer, name, start, Some(notes))
+        let pinned = match self.claim(a, name).await {
+            Ok(_) => None,
+            // Only a stop has another way, and only past a job's hold.
+            Err(answer) if !start && answer.code == Some(Code::DeskBusy) => {
+                match self.claim_held_stop(a, name, notes).await {
+                    Ok(id) => Some(id),
+                    Err(answer) => return answer,
+                }
+            }
+            Err(answer) => return answer,
+        };
+        self.stop_or_start_send(a, &bearer, name, start, pinned.as_deref(), Some(notes))
             .await
+    }
+
+    /// The stop of a desk an interrupted job holds: the one sandbox id it may
+    /// stop, noted durably, so a recovery of this stop is held to it too. The
+    /// Enclave decides; any refusal is `DESK_BUSY`, as without this claim.
+    async fn claim_held_stop(
+        &self,
+        a: &Admitted,
+        desk: &str,
+        notes: &dyn Notes,
+    ) -> Result<String, Answer> {
+        let v = a.verified();
+        match self
+            .claims
+            .stop_claim(desk, &v.request_id, &v.operation_id)
+            .await
+        {
+            Ok(id) if notes.backend_id(&id) => Ok(id),
+            // Claimed and not noted, or perhaps claimed with the answer lost:
+            // nothing was sent, and the claim's release is owed.
+            Ok(_) | Err(ClaimError::Unavailable(_)) => {
+                Err(self.refuse_claimed(a, desk, Code::BackendUnavailable).await)
+            }
+            Err(ClaimError::Refused(code)) => {
+                tracing::info!(request_id = %v.request_id, desk, code, "heldDeskNotStopped");
+                Err(refused(Code::DeskBusy))
+            }
+        }
+    }
+
+    /// Whether `sb` is the sandbox a stop of a held desk is pinned to.
+    fn is_pinned(sb: &Sandbox, pinned: Option<&str>) -> bool {
+        pinned.is_none_or(|id| sb.metadata.as_ref().is_some_and(|m| m.id == id))
     }
 
     /// What a start holds its desk to: its grant's CPU and memory limit, or, for a settle marker's read-back (which
@@ -1101,6 +1160,7 @@ impl Backend {
         bearer: &Bearer,
         name: &str,
         start: bool,
+        pinned: Option<&str>,
         send: Option<&dyn Notes>,
     ) -> Answer {
         // `None`: a read-back only (a settle marker said the change stopped),
@@ -1138,6 +1198,40 @@ impl Backend {
                             .await;
                     }
                 }
+                // Asked last, and again before a re-issue: the gateway takes
+                // a start it cannot finish, and the desk can then be neither
+                // started, stopped nor deleted.
+                let code = match self.gateway.configuration_admitted(bearer, name).await {
+                    Ok(true) => None,
+                    Ok(false) => {
+                        tracing::warn!(request_id = %a.verified().request_id, desk = name, "deskConfigurationNotAdmitted");
+                        Some(Code::BackendRefused)
+                    }
+                    Err(e) => Some(self.read_refusal(&e)),
+                };
+                if let Some(code) = code {
+                    if notes.reissue() {
+                        return Answer::running(&a.verified().request_id);
+                    }
+                    return self.refuse_claimed(a, name, code).await;
+                }
+            }
+            // The stop of a held desk goes to the sandbox the job was admitted
+            // on, or nowhere: read after its claim, which keeps every other
+            // change off the desk until this one is settled.
+            if pinned.is_some() {
+                let code = match self.gateway.sandbox(bearer, name).await {
+                    Ok(Some(sb)) if Self::is_pinned(&sb, pinned) => None,
+                    Ok(Some(_)) => Some(Code::DeskBusy),
+                    Ok(None) => Some(Code::DeskNotFound),
+                    Err(e) => Some(self.read_refusal(&e)),
+                };
+                if let Some(code) = code {
+                    if notes.reissue() {
+                        return Answer::running(&a.verified().request_id);
+                    }
+                    return self.refuse_claimed(a, name, code).await;
+                }
             }
             if !notes.sending() {
                 return self.not_noted(a, name, notes).await;
@@ -1158,7 +1252,7 @@ impl Backend {
         };
         let read = self
             .settle(a, bearer, name, |d| {
-                d.is_some_and(|(sb, _)| phase_is(sb, want))
+                d.is_some_and(|(sb, _)| phase_is(sb, want) && Self::is_pinned(sb, pinned))
             })
             .await;
         // A start never readies a desk whose limit this contract cannot
@@ -1176,6 +1270,7 @@ impl Backend {
             read,
             |sb, _| {
                 phase_is(sb, want)
+                    && Self::is_pinned(sb, pinned)
                     && (!start
                         || match &rule {
                             StartRule::Within(c) => Self::held_within(sb, c),
@@ -1216,12 +1311,8 @@ impl Backend {
         }
         // The baseline is the policy the desk was CREATED with: `spec.policy`,
         // which a policy change never moves; the live policy is its revision.
-        let baseline = match self.gateway.sandbox(&bearer, name).await {
-            Ok(Some(sb)) => sb
-                .spec
-                .and_then(|s| s.policy)
-                .and_then(|p| message_json(POLICY, &p))
-                .unwrap_or(Value::Null),
+        let sb = match self.gateway.sandbox(&bearer, name).await {
+            Ok(Some(sb)) => sb,
             Ok(None) => return self.refuse_claimed(a, name, Code::DeskNotFound).await,
             Err(e) => {
                 return self
@@ -1229,15 +1320,70 @@ impl Backend {
                     .await;
             }
         };
-        let next = match enforce::policy_change(&grant, &baseline, &body.policy) {
+        let next = match enforce::policy_change(&grant, &created_with(&sb), &body.policy) {
             Ok(p) => p,
             Err(code) => return self.refuse_claimed(a, name, code).await,
         };
+        if protected::hooked(&next) {
+            // The providers judged below are the ones the desk holds at the
+            // version the change is sent at: the gateway refuses it at any other.
+            if sb.metadata.as_ref().map(|m| m.resource_version) != Some(expected) {
+                return self.refuse_claimed(a, name, Code::VersionConflict).await;
+            }
+            match self.hook_covers(&bearer, &sb, &next, Some(&grant)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(code)) => return self.refuse_claimed(a, name, code).await,
+                Err(e) => {
+                    return self
+                        .conclude(a, name, Outcome::Refused, None, self.read_failed(&e))
+                        .await;
+                }
+            }
+        }
         let Some(policy) = message::<SandboxPolicy>(POLICY, &next) else {
             return self.refuse_claimed(a, name, Code::RequestInvalid).await;
         };
         self.policy_send(a, &bearer, name, policy, expected, Some(notes))
             .await
+    }
+
+    /// The step hook of the protected policy `next` covers exactly what the
+    /// desk `sb` reaches with it, its providers' hosts included. With a
+    /// `grant`, each provider must also be as the grant pins it.
+    async fn hook_covers(
+        &self,
+        bearer: &Bearer,
+        sb: &Sandbox,
+        next: &Value,
+        grant: Option<&crate::constraints::DeskConstraints>,
+    ) -> Result<Result<(), Code>, GatewayError> {
+        let names = sb.spec.as_ref().map_or(&[][..], |s| &s.providers);
+        let pins = grant.map(|g| &g.provider_config_digests);
+        Ok(match self.profiles(bearer, names, pins).await? {
+            Some(profiles) => protected::covers(next, &profiles),
+            None => Err(Code::ConstraintProviderConfigDigests),
+        })
+    }
+
+    /// A stored policy change may be sent again: an ordinary one as it was
+    /// admitted; a protected one, or one for a protected desk, only while it
+    /// still passes every check its first send passed.
+    async fn may_resend(&self, a: &Admitted, bearer: &Bearer, desk: &str, next: &Value) -> bool {
+        let Ok(Some(sb)) = self.gateway.sandbox(bearer, desk).await else {
+            return false;
+        };
+        let base = created_with(&sb);
+        if !protected::hooked(next) && !protected::hooked(&base) {
+            return true;
+        }
+        let Ok(grant) = enforce::grant(a.verified().grant.as_ref()) else {
+            return false;
+        };
+        enforce::policy_change(&grant, &base, next).is_ok()
+            && matches!(
+                self.hook_covers(bearer, &sb, next, Some(&grant)).await,
+                Ok(Ok(()))
+            )
     }
 
     async fn policy_send(
@@ -1250,6 +1396,7 @@ impl Backend {
         send: Option<&dyn Notes>,
     ) -> Answer {
         let want = message_digest(POLICY, &policy);
+        let protected = message_json(POLICY, &policy).filter(protected::hooked);
         // `None`: a read-back only (a settle marker said the change stopped),
         // nothing is sent. Otherwise noted durably first: not noted, not sent.
         if let Some(notes) = send {
@@ -1270,11 +1417,21 @@ impl Backend {
                 d.is_some_and(|(_, f)| f.policy_digest.is_some() && f.policy_digest == want)
             })
             .await;
+        // A provider changed while the policy was: read again now it is loaded.
+        let (read, covered) = match (&read, &protected) {
+            (Ok(Some(Some((sb, _)))), Some(next)) => {
+                match self.hook_covers(bearer, sb, next, None).await {
+                    Ok(c) => (read, c.is_ok()),
+                    Err(e) => (Err(e), false),
+                }
+            }
+            _ => (read, true),
+        };
         self.finish(
             a,
             name,
             read,
-            |_, f| f.policy_digest == want,
+            |_, f| f.policy_digest == want && covered,
             false,
             bearer,
             send.is_none(),
@@ -1454,8 +1611,15 @@ impl Backend {
                 // Its id was never noted: only the host procedure settles it.
                 None => Answer::running(&a.verified().request_id),
             },
-            Operation::Stop => self.stop_or_start_send(a, &bearer, desk, false, send).await,
-            Operation::Start => self.stop_or_start_send(a, &bearer, desk, true, send).await,
+            // Only the stop of a held desk noted an id: it stays held to it.
+            Operation::Stop => {
+                self.stop_or_start_send(a, &bearer, desk, false, backend_id, send)
+                    .await
+            }
+            Operation::Start => {
+                self.stop_or_start_send(a, &bearer, desk, true, None, send)
+                    .await
+            }
             Operation::PolicySet => {
                 let parsed = enforce::body::<enforce::PolicySetBody>(body)
                     .ok()
@@ -1466,6 +1630,10 @@ impl Backend {
                     });
                 match parsed {
                     Some((policy, expected)) => {
+                        let next = message_json(POLICY, &policy).unwrap_or(Value::Null);
+                        if send.is_some() && !self.may_resend(a, &bearer, desk, &next).await {
+                            return Answer::running(&a.verified().request_id);
+                        }
                         self.policy_send(a, &bearer, desk, policy, expected, send)
                             .await
                     }
@@ -1487,6 +1655,15 @@ impl Backend {
             _ => Answer::running(&a.verified().request_id),
         }
     }
+}
+
+/// The policy the desk was created with, in canonical form.
+fn created_with(sb: &Sandbox) -> Value {
+    sb.spec
+        .as_ref()
+        .and_then(|s| s.policy.as_ref())
+        .and_then(|p| message_json(POLICY, p))
+        .unwrap_or(Value::Null)
 }
 
 fn phase_is(sb: &Sandbox, want: SandboxPhase) -> bool {
@@ -1529,3 +1706,8 @@ mod settle_tests;
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 #[path = "driver_policy_read_tests.rs"]
 mod policy_read_tests;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[path = "driver_protected_tests.rs"]
+mod protected_tests;

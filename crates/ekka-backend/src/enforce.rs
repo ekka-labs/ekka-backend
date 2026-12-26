@@ -29,6 +29,7 @@ use crate::answer::Code;
 use crate::constraints::DeskConstraints;
 use crate::digest_cmd::policy_digest;
 use crate::normalize::{canonical, POLICY};
+use crate::protected;
 
 /// The gateway adds a rule under this prefix for each attached provider; a
 /// caller's policy never carries one (OpenShell refuses them and adds them
@@ -43,6 +44,7 @@ const ENFORCE: &str = "NETWORK_ENFORCEMENT_MODE_ENFORCE";
 pub(crate) struct CreateBody {
     pub name: String,
     pub image: String,
+    #[serde(deserialize_with = "crate::protected::policy")]
     pub policy: Value,
     pub providers: Vec<String>,
     #[serde(default)]
@@ -90,6 +92,7 @@ pub(crate) fn desk_id(s: &str) -> bool {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PolicySetBody {
+    #[serde(deserialize_with = "crate::protected::policy")]
     pub policy: Value,
     pub expected_resource_version: String,
 }
@@ -212,7 +215,8 @@ pub(crate) fn recheck(g: &DeskConstraints, b: &CreateBody) -> Result<Value, Code
 
 /// A policy change, against the desk's creation policy `baseline`, before the
 /// backend is called. Returns the new policy in canonical form. Called by the
-/// driver, which reads the baseline.
+/// driver, which reads the baseline. A protected desk stays protected, and its
+/// new policy must be one the grant lists (`protected.rs`).
 ///
 /// # Errors
 /// The limit that refused it.
@@ -229,6 +233,8 @@ pub(crate) fn policy_change(
         }
     }
     network(g, &next)?;
+    let digest = policy_digest(new).ok_or(Code::RequestInvalid)?;
+    protected::change(g, &base, &next, &digest)?;
     let allowed = programs(&base);
     if !programs(&next).is_subset(&allowed) {
         return Err(Code::ConstraintPolicyBaseline);
@@ -330,13 +336,8 @@ fn network(g: &DeskConstraints, policy: &Value) -> Result<(), Code> {
     if all.is_some_and(|m| m.keys().any(|k| k.starts_with(PROVIDER_RULE))) {
         return Err(Code::FieldNotAllowed);
     }
-    if policy
-        .get("networkMiddlewares")
-        .and_then(Value::as_object)
-        .is_some_and(|m| !m.is_empty())
-    {
-        return Err(Code::FieldNotAllowed);
-    }
+    // The one network middleware a policy may carry, and only as a whole.
+    protected::shape(policy)?;
     let net = &g.policy_baseline.network;
     for (_, rule) in rules(policy) {
         for e in rule

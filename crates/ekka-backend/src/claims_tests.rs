@@ -191,6 +191,45 @@ fn the_claim_result_names_the_required_providers() {
     assert_eq!(r["properties"]["required_providers"]["type"], "array");
 }
 
+/// The stop claim is asked with exactly the published request, reads the
+/// published answer, and names a published refusal by its code.
+#[tokio::test]
+async fn the_stop_claim_is_the_published_one() {
+    let read = |file: &str| -> Value {
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../vendor/contracts/backend/samples"
+        );
+        serde_json::from_str(&std::fs::read_to_string(format!("{dir}/{file}")).unwrap()).unwrap()
+    };
+    let request = read("desk-stop-claim.request.json");
+    let result = read("desk-stop-claim.result.json");
+    let refused = read("desk-stop-claim.refused-not-proven.json");
+    let p = |k: &str| request["params"][k].as_str().unwrap().to_string();
+
+    let d = dir();
+    let answer = json!({ "jsonrpc": "2.0", "id": 1, "result": result });
+    let seen = enclave(d.path(), Arc::new(move |_| answer.clone()));
+    let c = Claims::beside(&d.path().join("backend.sock"), uid());
+    let id = c
+        .stop_claim(&p("desk"), &p("operation_id"), &p("call_id"))
+        .await
+        .unwrap();
+    assert_eq!(id, result["sandbox_id"].as_str().unwrap());
+    assert_eq!(*seen.lock().unwrap(), std::slice::from_ref(&request));
+
+    let d = dir();
+    enclave(d.path(), Arc::new(move |_| refused.clone()));
+    let c = Claims::beside(&d.path().join("backend.sock"), uid());
+    let e = c
+        .stop_claim(&p("desk"), &p("operation_id"), &p("call_id"))
+        .await;
+    assert!(
+        matches!(&e, Err(ClaimError::Refused(code)) if code == "STOP_NOT_PROVEN"),
+        "{e:?}"
+    );
+}
+
 /// Every Enclave call has a time limit: an Enclave
 /// that reads the claim and never answers fails it at the limit, as
 /// unavailable, never a hang.

@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use openshell_proto::openshell::datamodel::v1::{workspace_selector, Provider, WorkspaceSelector};
 use openshell_proto::openshell::sandbox::v1::{
-    setting_value, GetSandboxConfigRequest, SandboxPolicy, SettingValue,
+    setting_value, GetSandboxConfigRequest, GetSandboxConfigResponse, SandboxPolicy, SettingValue,
 };
 use openshell_proto::openshell::v1::{
     open_shell_client::OpenShellClient, CreateSandboxRequest, DeleteSandboxRequest,
@@ -633,6 +633,52 @@ impl Gateway {
         Ok(())
     }
 
+    /// Whether the gateway admits the sandbox's effective configuration, by
+    /// its own answer to GetSandboxConfig. It is what the desk is given when
+    /// it starts, and a start does not check it: a desk started on one that is
+    /// not admitted (a policy that names a middleware the gateway no longer
+    /// has) waits for a repair and never becomes ready.
+    ///
+    /// # Errors
+    /// Any answer that does not say.
+    pub async fn configuration_admitted(
+        &self,
+        bearer: &Bearer,
+        name: &str,
+    ) -> Result<bool, GatewayError> {
+        match self.sandbox_config(bearer, name).await {
+            Ok(config) => Ok(config.configuration_admitted),
+            // How the gateway answers a person for a configuration it finds
+            // invalid.
+            Err(GatewayError::Refused {
+                code: tonic::Code::FailedPrecondition | tonic::Code::InvalidArgument,
+                ..
+            }) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn sandbox_config(
+        &self,
+        bearer: &Bearer,
+        name: &str,
+    ) -> Result<GetSandboxConfigResponse, GatewayError> {
+        let req = Self::request(
+            GetSandboxConfigRequest {
+                workspace_scope: self.scope(),
+                name: name.to_string(),
+            },
+            bearer,
+        )
+        .await?;
+        Ok(self
+            .grpc
+            .clone()
+            .get_sandbox_config(req)
+            .await?
+            .into_inner())
+    }
+
     /// The sandbox's effective `proposal_approval_mode`, read back with
     /// GetSandboxConfig: `None` when it carries none, or not as a string.
     ///
@@ -643,20 +689,7 @@ impl Gateway {
         bearer: &Bearer,
         name: &str,
     ) -> Result<Option<String>, GatewayError> {
-        let req = Self::request(
-            GetSandboxConfigRequest {
-                workspace_scope: self.scope(),
-                name: name.to_string(),
-            },
-            bearer,
-        )
-        .await?;
-        let config = self
-            .grpc
-            .clone()
-            .get_sandbox_config(req)
-            .await?
-            .into_inner();
+        let config = self.sandbox_config(bearer, name).await?;
         Ok(config
             .settings
             .get(APPROVAL_MODE_SETTING)
