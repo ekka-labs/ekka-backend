@@ -154,11 +154,17 @@ impl Backend {
         if !is_uuid(&id) {
             return self.refuse_claimed(a, name, Code::BackendRefused).await;
         }
+        let created_hooked = crate::protected::hooked(&super::created_with(&sb));
         let spec = sb.spec.clone().unwrap_or_default();
         let image = spec.template.map(|t| t.image).unwrap_or_default();
         let ekka_desk = meta.labels.get(DESK_LABEL).map(String::as_str) == Some("true");
         if let Err(code) = enforce::discovery_desk(window, ekka_desk, &image, &spec.providers) {
             return self.refuse_claimed(a, name, code).await;
+        }
+        // `auto` lets a desk widen its own policy: never a protected one, whose
+        // every policy the grant lists.
+        if created_hooked {
+            return self.refuse_claimed(a, name, Code::DeskNotDiscovery).await;
         }
         if !notes.sending() {
             return self.not_noted(a, name, notes).await;

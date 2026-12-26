@@ -293,6 +293,15 @@ pub fn delete(
     )
 }
 
+/// Whether `name`'s policy names a middleware while none is registered.
+pub(crate) fn hook_missing(s: &State, name: &str) -> bool {
+    s.no_step_hook
+        && s.sandboxes
+            .get(name)
+            .and_then(|sb| sb.spec.as_ref()?.policy.as_ref())
+            .is_some_and(|p| !p.network_middlewares.is_empty())
+}
+
 fn stop_or_start(
     st: &Shared,
     rpc: &str,
@@ -307,6 +316,11 @@ fn stop_or_start(
     if let Some(r) = replayed(&s, rpc, request_id, payload) {
         return r;
     }
+    let to = if to == SandboxPhase::Ready && hook_missing(&s, name) {
+        SandboxPhase::Provisioning
+    } else {
+        to
+    };
     let Some(sb) = s.sandboxes.get_mut(name) else {
         return Err(Status::not_found("no such sandbox"));
     };

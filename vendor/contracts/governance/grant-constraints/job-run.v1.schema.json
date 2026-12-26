@@ -1,0 +1,21 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://schemas.ekka.ai/governance/grant-constraints/job-run.v1.schema.json",
+  "title": "JobRunGrantConstraintsV1",
+  "description": "The limits on a grant to run jobs on a desk: `job.run` on `desks/<name>`. A grant with no constraints at all carries no limits of its own. A grant that carries constraints carries exactly this closed form: an unknown key is refused, never ignored, because an ignored limit is a limit nobody enforces. Govern checks it when the grant is written and again whenever the grant is used, and refuses the work when it does not hold.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "step_scope"
+  ],
+  "properties": {
+    "step_scope": {
+      "description": "What a job run under this grant may reach outside its desk while its work runs: only the listed requests, each also inside the desk's own policy. An empty list reaches nothing. It is the `rules` form of a version 2 desk request's `step_authority.scope`, by reference, so the grant and the signed request have one definition; the signed scope equals this value. The explicit full desk form is not accepted on a grant. Which requests are permitted is separate from the grant's conditions, which say when the grant applies, and from the provider approval a step's inference uses.",
+      "allOf": [
+        {
+          "$ref": "https://schemas.ekka.ai/execution/job-desk.request.v2.schema.json#/properties/step_authority/properties/scope/oneOf/0"
+        }
+      ]
+    }
+  }
+}

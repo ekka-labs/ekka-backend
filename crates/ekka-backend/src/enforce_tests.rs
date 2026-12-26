@@ -902,3 +902,50 @@ fn a_new_body_that_is_not_an_object_is_refused_but_a_recorded_one_still_reads() 
     .unwrap();
     assert!(super::request::<CreateBody>(&object).is_ok());
 }
+
+/// The hook and the launcher directory together, on the grant's list, are the
+/// one desk policy with a network middleware a create may carry.
+#[test]
+fn a_granted_protected_policy_is_created_and_changed_only_as_listed() {
+    let mut p = policy();
+    p["filesystem"]["readOnly"] = json!(["/usr", "/opt/ekka/step-launch"]);
+    p["networkPolicies"]["github"]["endpoints"][0]["protocol"] = json!("rest");
+    // The directory alone fails, its digest listed or not.
+    let alone = grant_for(&[&p]);
+    assert_eq!(
+        try_create(&alone, &create_body(&p)).unwrap_err(),
+        Code::FieldNotAllowed
+    );
+    p["networkMiddlewares"] = json!({"ekka_step": {
+        "name": "ekka-step", "middleware": "ekka-step", "onError": "fail_closed",
+        "order": 10, "endpoints": { "include": ["api.github.com"] }
+    }});
+    assert_eq!(
+        try_create(&alone, &create_body(&p)).unwrap_err(),
+        Code::ConstraintPolicyDigests
+    );
+    let g = grant_for(&[&p]);
+    try_create(&g, &create_body(&p)).unwrap();
+    // The same policy again is listed; a narrower one is not.
+    policy_change(&g, &p, &p).unwrap();
+    let mut next = p.clone();
+    next["networkPolicies"]["github"]["endpoints"][0]["access"] =
+        json!("NETWORK_ACCESS_PRESET_READ_ONLY");
+    assert_eq!(
+        policy_change(&g, &p, &next).unwrap_err(),
+        Code::ConstraintPolicyDigests
+    );
+    policy_change(&grant_for(&[&next]), &p, &next).unwrap();
+    // Without its hook the desk's directory stands alone: refused, listed or not.
+    let mut bare = p.clone();
+    bare.as_object_mut().unwrap().remove("networkMiddlewares");
+    assert_eq!(
+        policy_change(&grant_for(&[&bare]), &p, &bare).unwrap_err(),
+        Code::FieldNotAllowed
+    );
+    // An ordinary desk never gains one, listed or not.
+    assert_eq!(
+        policy_change(&g, &policy(), &p).unwrap_err(),
+        Code::ConstraintPolicyBaseline
+    );
+}

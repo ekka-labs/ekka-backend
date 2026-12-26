@@ -72,6 +72,11 @@ pub fn get_config(
     if !s.sandboxes.contains_key(&q.name) {
         return Err(Status::not_found("no such sandbox"));
     }
+    if crate::sandboxes::hook_missing(&s, &q.name) {
+        return Err(Status::failed_precondition(
+            "effective policy middleware registration is invalid: middleware 'ekka-step' is not registered",
+        ));
+    }
     let settings = s
         .settings
         .get(&q.name)
@@ -92,6 +97,7 @@ pub fn get_config(
         .collect();
     Ok(Response::new(GetSandboxConfigResponse {
         settings,
+        configuration_admitted: true,
         workspace: ws,
         ..Default::default()
     }))
